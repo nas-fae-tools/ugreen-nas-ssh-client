@@ -16,18 +16,26 @@ const TermMgr = (() => {
     } catch (e) {}
   }
 
+  function invalidateRetry(s) {
+    clearTimeout(s.retryTimer);
+    s.retryGeneration = (s.retryGeneration || 0) + 1;
+  }
+
   async function ensureSshThenConnect(s, sid) {
+    const generation = s.retryGeneration;
+    const obsolete = () => sessions[sid] !== s || s.closedByUser || generation !== s.retryGeneration;
     // 底层 SSH 已断，需要先重建 SSH，再开 WS
     try {
       emitStatus(sid, "connecting");
       const r = await fetch("/api/sessions/" + encodeURIComponent(sid) + "/reconnect", { method: "POST" });
       const j = await r.json();
-      if (sessions[sid] !== s || s.closedByUser) return;
+      if (obsolete()) return;
       if (!j.ok) throw new Error(j.message || "SSH 重连失败");
       window.dispatchEvent(new CustomEvent('sessionreconnected', {detail: {sid, data: j.data}}));
       s.needsSshReconnect = false;
       connectWs(s, sid);
     } catch (e) {
+      if (obsolete()) return;
       s.term.write("\r\n\x1b[31m[SSH 重连失败] " + e.message + "\x1b[0m\r\n");
       // 继续走 WS 重试计数
       onWsClose(s, sid);
@@ -48,8 +56,10 @@ const TermMgr = (() => {
     }
     emitStatus(sid, "connecting");
     s.term.write("\r\n\x1b[33m[连接已断开] 正在重连…（" + s.retries + "/" + MAX_RETRIES + "）\x1b[0m\r\n");
-    setTimeout(() => {
-      if (!s.closedByUser && !s.refused && !s.waitingKey) {
+    invalidateRetry(s);
+    const generation = s.retryGeneration;
+    s.retryTimer = setTimeout(() => {
+      if (generation === s.retryGeneration && sessions[sid] === s && !s.closedByUser && !s.refused && !s.waitingKey) {
         if (s.needsSshReconnect) ensureSshThenConnect(s, sid);
         else connectWs(s, sid);
       }
@@ -57,12 +67,14 @@ const TermMgr = (() => {
   }
 
   function connectWs(s, sid) {
+    invalidateRetry(s);
     s.pasteAppearance.clear();
     const ws = new WebSocket(`/ws/terminal?sid=${encodeURIComponent(sid)}`);
     ws.binaryType = "arraybuffer";
     s.ws = ws;
 
     ws.onopen = () => {
+      if (s.ws !== ws || s.closedByUser) return;
       // 注意：不要在这里重置 s.retries，否则每次 ws 握手成功都会回到 1
       fitAndResize(s);
       if (canInteract(s)) s.term.focus();
@@ -70,7 +82,7 @@ const TermMgr = (() => {
     ws.onmessage = (ev) => {
       // v1.91：只处理「当前活跃」WS 的消息——reconnect() 换新 WS 后，旧 WS 的
       // 残留消息（ EOF/closed 等）不得再写入终端或触发状态机
-      if (s.ws !== ws) { try { ws.close(); } catch (e) {} return; }
+      if (s.ws !== ws || s.closedByUser) { try { ws.close(); } catch (e) {} return; }
       if (typeof ev.data === "string") {
         try {
           const obj = JSON.parse(ev.data);
@@ -396,6 +408,7 @@ const TermMgr = (() => {
   function stop(sid) {
     const s = sessions[sid];
     if (!s) return;
+    invalidateRetry(s);
     s.closedByUser = true;          // 主动停止，不再自动重连
     s.waitingKey = false;
     s.needsSshReconnect = false;
@@ -421,6 +434,7 @@ const TermMgr = (() => {
   function dispose(sid) {
     const s = sessions[sid];
     if (!s) return;
+    invalidateRetry(s);
     s.closedByUser = true;          // 主动关闭，不再重连
     try { s.ws.close(); } catch (e) {}
     s.pasteAppearance.clear();

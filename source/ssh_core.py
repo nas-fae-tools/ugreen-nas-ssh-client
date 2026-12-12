@@ -20,6 +20,7 @@ from aiohttp import web
 
 from utils import boot_log
 from tools_safety import StorageTools, check_connection, tool_operation
+from file_transfer import FileTransfers
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +67,7 @@ def parse_connection(text: str) -> tuple[str, int]:
 # ---------------------------------------------------------------------------
 # 会话管理
 # ---------------------------------------------------------------------------
-class Session(StorageTools):
+class Session(StorageTools, FileTransfers):
     def __init__(self, sid: str, name: str, host: str, port: int,
                  username: str, password: Optional[str],
                  private_key: Optional[str], passphrase: Optional[str],
@@ -307,27 +308,27 @@ class Session(StorageTools):
         self.sftp_available = False
         if self.auto_sudo:
             boot_log("SFTP 仅建立普通用户通道；root 视图请使用右侧「终端视图」(sudo shell)")
+        connection = self.conn
         try:
-            self.sftp = await asyncio.wait_for(self.conn.start_sftp_client(), timeout=10)
+            client = await asyncio.wait_for(connection.start_sftp_client(), timeout=10)
+            if self.conn is not connection:
+                client.exit()
+                return False
+            self.sftp = client
         except asyncio.TimeoutError:
             # v1.44: 菜单型/受限型 SSH 服务（如测速跳板机）会接受通道请求但永不响应
             # SFTP 子系统初始化，start_sftp_client 无限挂起 → 整个 connect 卡死在"连接中"。
             # 加 10s 上限，超时按"无 SFTP"降级处理，不阻断连接（与下方异常路径一致）。
             boot_log("SFTP 子系统响应超时（10s，仅终端视图可用）")
-            self.sftp = None
+            if self.conn is connection:
+                self.sftp = None
             return False
         except Exception as e:  # noqa: BLE001
             boot_log(f"SFTP 子系统不可用（仅终端视图可用）：{e!r}")
-            self.sftp = None
+            if self.conn is connection:
+                self.sftp = None
             return False
         self.sftp_available = True
-        # 诊断：记录 SFTP 当前目录与 / 下的样本，便于排查目录不一致问题
-        try:
-            cwd = await self.sftp.realpath(".")
-            sample = await self.sftp.listdir("/")
-            boot_log(f"SFTP 初始化完成：cwd={cwd!r}, / sample={sample[:15]!r}")
-        except Exception as e:  # noqa: BLE001
-            boot_log(f"SFTP 初始化诊断读取失败：{e!r}")
         return True
 
     async def enable_sftp(self) -> bool:
@@ -352,17 +353,13 @@ class Session(StorageTools):
             return {"ok": False, "msg": "轻量连接无 SFTP 通道"}
         if self.sftp is None:
             return {"ok": True, "msg": "SFTP 通道本就未建立"}
+        channel, self.sftp = self.sftp, None
+        self.sftp_available = False
+        channel.exit()
         try:
-            try:
-                await asyncio.wait_for(self.sftp.exit(), timeout=5)
-            except Exception:  # noqa: BLE001
-                try:
-                    self.sftp.close()
-                except Exception:  # noqa: BLE001
-                    pass
-        finally:
-            self.sftp = None
-            self.sftp_available = False
+            await asyncio.wait_for(channel.wait_closed(), timeout=5)
+        except asyncio.TimeoutError:
+            boot_log('SFTP 通道关闭等待超时')
         boot_log("SFTP 通道已手动停止（SSH 连接保持）")
         return {"ok": True, "msg": "SFTP 通道已停止（终端连接保持，可随时重新连接）"}
 
@@ -605,222 +602,10 @@ class Session(StorageTools):
         if res.returncode != 0:
             raise RuntimeError("创建目录失败：" + (res.stderr.strip() or f"exit {res.returncode}"))
 
-    async def shell_upload(self, remotepath: str, reader, cancel_ev: "asyncio.Event | None" = None) -> tuple[str, bool]:
-        """通过 sudo 启动的 base64 管道把本地文件内容写入远端路径（root 权限）。
-
-        遇到同名文件自动重命名；支持通过 cancel_ev 取消（取消时删除已写入的半截文件）。
-        返回 (最终保存路径, 是否发生了重命名)。
-        """
-        if self.conn is None or not self.password:
-            raise RuntimeError("终端视图需要密码才能执行 sudo")
-        import base64
-        import shlex
-        dirpath = posixpath.dirname(remotepath) or "/"
-        existing = await self.list_shell_names(dirpath)
-        real_path, renamed = self._rename_if_exists(remotepath, existing)
-        # 远端用 sudo -S -i 提权后，base64 -d > 文件
-        # 分块传输，避免单次命令过大
-        chunk = await reader.read(65536)
-        if cancel_ev is not None and cancel_ev.is_set():
-            raise asyncio.CancelledError()
-        if not chunk:
-            # 空文件也要创建
-            cmd = f"sudo -S -i bash -c {shlex.quote(':' + ' > ' + shlex.quote(real_path))}"
-            res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=20)
-            if res.returncode != 0:
-                raise RuntimeError("上传失败：" + (res.stderr.strip() or f"exit {res.returncode}"))
-            return real_path, renamed
-        # 用 dd 追加写入，避免 shell 特殊字符转义问题
-        first = True
-        try:
-            while chunk:
-                if cancel_ev is not None and cancel_ev.is_set():
-                    raise asyncio.CancelledError()
-                b64 = base64.b64encode(chunk).decode("ascii")
-                # 每块独立命令，> 首次，>> 后续
-                redir = ">" if first else ">>"
-                # 远端：base64 -d 解码后写入；sudo 提权
-                inner = f"echo {b64} | base64 -d {redir} {shlex.quote(real_path)}"
-                cmd = f"sudo -S -i bash -c {shlex.quote(inner)}"
-                res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=30)
-                if res.returncode != 0:
-                    raise RuntimeError("上传失败：" + (res.stderr.strip() or f"exit {res.returncode}"))
-                first = False
-                chunk = await reader.read(65536)
-        except asyncio.CancelledError:
-            # 取消：删除已写入的半截文件
-            try:
-                del_cmd = f"sudo -S -i rm -f {shlex.quote(real_path)}"
-                await self.conn.run(del_cmd, input=self.password + "\n", check=False, timeout=20)
-            except Exception:  # noqa: BLE001
-                pass
-            raise
-        return real_path, renamed
-
-    async def _shell_resolve_path(self, remotepath: str) -> tuple[str, bool]:
-        """终端视图下解析下载路径。
-
-        返回 (实际要读取的路径, 是否可下载)。
-        - 普通文件：返回原路径，可下载。
-        - 目录：返回原路径，不可下载。
-        - 符号链接：解析真实目标；目标是文件则返回真实路径，目标是目录则不可下载。
-        """
-        import shlex
-
-        quoted = shlex.quote(remotepath)
-        inner = (
-            f"if [ -d {quoted} ]; then echo DIR; "
-            f"elif [ -L {quoted} ]; then rp=$(readlink -f {quoted}); "
-            f"if [ -d \"$rp\" ]; then echo DIR; else echo \"$rp\"; fi; "
-            f"elif [ -f {quoted} ]; then echo FILE; "
-            f"else echo OTHER; fi"
-        )
-        cmd = f"sudo -S -i bash -c {shlex.quote(inner)}"
-        res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=20)
-        if res.returncode != 0:
-            raise RuntimeError("下载失败：" + (res.stderr.strip() or f"exit {res.returncode}"))
-        line = res.stdout.strip().splitlines()[0] if res.stdout.strip() else "OTHER"
-        if line == "DIR":
-            return remotepath, False
-        if line == "OTHER":
-            return remotepath, False
-        if line == "FILE":
-            return remotepath, True
-        # line 是 readlink -f 得到的真实文件路径
-        return line.strip(), True
-
-    async def shell_download(self, remotepath: str, resp: web.StreamResponse) -> None:
-        """通过 sudo 启动的 base64 把远端文件读出（root 权限），回传本地。"""
-        if self.conn is None or not self.password:
-            raise RuntimeError("终端视图需要密码才能执行 sudo")
-        import shlex
-        real_path, ok = await self._shell_resolve_path(remotepath)
-        if not ok:
-            raise RuntimeError("无法下载目录，请选择文件")
-        cmd = f"sudo -S -i base64 {shlex.quote(real_path)}"
-        res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=60)
-        if res.returncode != 0:
-            raise RuntimeError("下载失败：" + (res.stderr.strip() or f"exit {res.returncode}"))
-        import base64
-        data = base64.b64decode(res.stdout.replace("\n", ""))
-        await resp.write(data)
-
-    async def shell_download_to_local(self, remotepath: str, localpath: str) -> int:
-        """终端视图：把远端文件下载到本地文件路径，返回写入字节数。"""
-        if self.conn is None or not self.password:
-            raise RuntimeError("终端视图需要密码才能执行 sudo")
-        import base64
-        import shlex
-        real_path, ok = await self._shell_resolve_path(remotepath)
-        if not ok:
-            raise RuntimeError("无法下载目录，请选择文件")
-        cmd = f"sudo -S -i base64 {shlex.quote(real_path)}"
-        res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=120)
-        if res.returncode != 0:
-            raise RuntimeError("下载失败：" + (res.stderr.strip() or f"exit {res.returncode}"))
-        data = base64.b64decode(res.stdout.replace("\n", ""))
-        with open(localpath, "wb") as f:
-            f.write(data)
-        return len(data)
-
-    async def download(self, remotepath: str, resp: web.StreamResponse) -> None:
-        rf = await self.sftp.open(remotepath, "rb")
-        resp.enable_compression()
-        while True:
-            chunk = await rf.read(65536)
-            if not chunk:
-                break
-            await resp.write(chunk)
-        await rf.close()
-
-    async def download_to_local(self, remotepath: str, localpath: str) -> int:
-        """普通 SFTP 视图：把远端文件下载到本地文件路径，返回写入字节数。"""
-        rf = await self.sftp.open(remotepath, "rb")
-        total = 0
-        with open(localpath, "wb") as f:
-            while True:
-                chunk = await rf.read(65536)
-                if not chunk:
-                    break
-                f.write(chunk)
-                total += len(chunk)
-        await rf.close()
-        return total
-
-    @staticmethod
-    def _rename_if_exists(remotepath: str, existing: set[str]) -> tuple[str, bool]:
-        """若 remotepath 的文件名已存在于 existing 集合中，自动重命名为
-        name(1).ext / name(2).ext …，返回 (最终路径, 是否发生了重命名)。
-
-        注意：远端是 POSIX 路径，必须用 posixpath（不能用 os.path，否则在
-        Windows 打包环境下会错误地用反斜杠拼接）。
-        """
-        base = posixpath.basename(remotepath)
-        if base not in existing:
-            return remotepath, False
-        dirn, name_ext = posixpath.split(remotepath)
-        name, ext = posixpath.splitext(name_ext)
-        i = 1
-        while True:
-            candidate = posixpath.join(dirn, f"{name}({i}){ext}")
-            if posixpath.basename(candidate) not in existing:
-                return candidate, True
-            i += 1
-
-    async def list_names(self, dirpath: str) -> set[str]:
-        """返回某目录下的文件名集合（普通 SFTP 视图）。"""
-        if self.sftp is None:
-            raise RuntimeError("SFTP 未就绪")
-        try:
-            return set(await self.sftp.listdir(dirpath))
-        except Exception:  # noqa: BLE001
-            return set()
-
-    async def upload(self, remotepath: str, reader, cancel_ev: "asyncio.Event | None" = None) -> tuple[str, bool]:
-        """普通 SFTP 上传；遇到同名文件自动重命名，支持取消。
-
-        返回 (最终保存路径, 是否发生了重命名)。
-        """
-        dirpath = posixpath.dirname(remotepath) or "/"
-        existing = await self.list_names(dirpath)
-        real_path, renamed = self._rename_if_exists(remotepath, existing)
-        lf = await self.sftp.open(real_path, "wb")
-        try:
-            while True:
-                if cancel_ev is not None and cancel_ev.is_set():
-                    raise asyncio.CancelledError()
-                chunk = await reader.read(65536)
-                if not chunk:
-                    break
-                await lf.write(chunk)
-        finally:
-            try:
-                await lf.close()
-            except Exception:  # noqa: BLE001
-                pass
-            if cancel_ev is not None and cancel_ev.is_set():
-                # 取消时删除已写入的半截文件
-                try:
-                    await self.sftp.remove(real_path)
-                except Exception:  # noqa: BLE001
-                    pass
-                raise asyncio.CancelledError()
-        return real_path, renamed
-
-    async def list_shell_names(self, dirpath: str) -> set[str]:
-        """返回某目录下的文件名集合（终端视图，sudo shell 列出的真实文件名）。"""
-        if self.conn is None or not self.password:
-            raise RuntimeError("终端视图需要密码才能执行 sudo")
-        import shlex
-        quoted = shlex.quote(dirpath)
-        cmd = f"sudo -S -i find {quoted} -maxdepth 1 -mindepth 1 -printf '%f\\n'"
-        res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=20)
-        if res.returncode != 0:
-            return set()
-        return set(line.strip() for line in res.stdout.splitlines() if line.strip())
-
     async def close(self) -> None:
         self.status = "closed"
+        self.sftp = None
+        self.sftp_available = False
         if self.restore_task and not self.restore_task.done():
             self.restore_task.cancel()
             await asyncio.gather(self.restore_task, return_exceptions=True)
@@ -1566,6 +1351,19 @@ class Session(StorageTools):
 
         services: list[dict] = []
         notes: list[str] = []
+        checks = {'systemd': False, 'docker': False, 'health': False, 'synology': False}
+        connection, token = self.conn, self.tool_token
+
+        async def probe(key, command):
+            binary = command.split()[0]
+            script = f'command -v {binary} >/dev/null || exit 127; exec {command}'
+            result = await asyncio.wait_for(connection.run('sudo -S -p "" -- sh -c ' + shlex.quote(script),
+                input=self.password + '\n', check=False, timeout=25), 30)
+            if result.returncode == 127:
+                checks[key] = None
+                if key not in ('health', 'synology'):
+                    notes.append(f'{binary} 未安装，已跳过')
+            return result
 
         # --- 0) 读取 /var/targets/ 识别应用服务 ---
         app_targets: set[str] = set()
@@ -1609,9 +1407,9 @@ class Session(StorageTools):
 
         # --- 1) systemd 失败单元 ---
         try:
-            cmd = "sudo -S -i systemctl list-units --state=failed --no-legend --no-pager"
-            res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=25)
+            res = await probe('systemd', 'systemctl list-units --state=failed --no-legend --no-pager')
             if res.returncode == 0:
+                checks['systemd'] = True
                 for raw in res.stdout.splitlines():
                     raw = raw.strip()
                     if not raw:
@@ -1630,19 +1428,19 @@ class Session(StorageTools):
                         "category": _classify(unit),
                         "detail": "systemd 单元处于 failed 状态",
                     })
-            else:
-                # 可能是 NAS 没有 systemd（如群晖改用 synoservice / BusyBox）
-                notes.append("systemctl 不可用或返回非 0，已跳过 systemd 检查")
+            elif checks['systemd'] is not None:
+                notes.append('systemctl 检查失败')
         except Exception as e:  # noqa: BLE001
             notes.append("systemctl 检查异常：" + str(e))
 
         # --- 2) Docker 容器（异常退出 / 重启失败 / 死掉）---
         try:
-            cmd = ("sudo -S -i docker ps -a --format '{{.Names}}\\t{{.Status}}' "
+            cmd = ("docker ps -a --format '{{.Names}}\\t{{.Status}}' "
                    "--filter 'status=exited' --filter 'status=restarting' "
                    "--filter 'status=dead' --filter 'status=created'")
-            res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=25)
+            res = await probe('docker', cmd)
             if res.returncode == 0:
+                checks['docker'] = True
                 for line in res.stdout.splitlines():
                     line = line.strip()
                     if not line:
@@ -1657,8 +1455,8 @@ class Session(StorageTools):
                         "category": "docker",
                         "detail": "容器状态：" + cstatus,
                     })
-            else:
-                notes.append("docker 不可用或返回非 0，已跳过容器检查")
+            elif checks['docker'] is not None:
+                notes.append('Docker 容器检查失败')
         except Exception as e:  # noqa: BLE001
             notes.append("docker 检查异常：" + str(e))
 
@@ -1666,10 +1464,11 @@ class Session(StorageTools):
         # 此前只查 status=exited，会漏掉「仍在运行但健康检查失败」的容器——这类
         # 容器恰恰是半死不活、最需要被发现的状态（如 Web 服务持续返回异常）。
         try:
-            cmd = ("sudo -S -i docker ps --filter 'health=unhealthy' "
+            cmd = ("docker ps --filter 'health=unhealthy' "
                    "--format '{{.Names}}\\t{{.Status}}'")
-            res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=25)
+            res = await probe('health', cmd)
             if res.returncode == 0:
+                checks['health'] = True
                 for line in res.stdout.splitlines():
                     line = line.strip()
                     if not line:
@@ -1684,17 +1483,19 @@ class Session(StorageTools):
                         "category": "docker",
                         "detail": "容器健康检查失败：" + cstatus,
                     })
+            elif checks['health'] is not None:
+                notes.append('Docker 健康检查未完成')
         except Exception as e:  # noqa: BLE001
             notes.append("docker unhealthy 检测异常：" + str(e))
 
         # --- 3) Synology 专用（群晖）：synoservice --list 中 failed 的 ---
         try:
-            cmd = "sudo -S -i synoservice --list 2>/dev/null | grep -i fail || true"
-            res = await self.conn.run(cmd, input=self.password + "\n", check=False, timeout=25)
-            if res.returncode == 0 and res.stdout.strip():
+            res = await probe('synology', 'synoservice --list')
+            if res.returncode == 0:
+                checks['synology'] = True
                 for line in res.stdout.splitlines():
                     line = line.strip()
-                    if not line:
+                    if 'fail' not in line.lower():
                         continue
                     services.append({
                         "name": line,
@@ -1702,11 +1503,16 @@ class Session(StorageTools):
                         "category": _classify(line),
                         "detail": "群晖 synoservice 标记为异常",
                     })
-        except Exception:  # noqa: BLE001
-            pass
+            elif checks['synology'] is not None:
+                notes.append('synoservice 检查失败')
+        except Exception as e:  # noqa: BLE001
+            notes.append('synoservice 检查异常：' + str(e))
 
+        if self.conn is not connection or self.tool_token != token:
+            raise RuntimeError('连接已改变，请重新检测')
         return {
             "ok": True,
+            'complete': any(checks.values()) and False not in checks.values(), 'checks': checks,
             "failed_count": len(services),
             "app_count": sum(1 for s in services if s.get("category") == "app"),
             "system_count": sum(1 for s in services if s.get("category") != "app"),

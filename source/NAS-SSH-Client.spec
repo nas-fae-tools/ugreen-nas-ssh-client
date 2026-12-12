@@ -8,7 +8,7 @@ import os
 # 旧方案 1.0.%Y.%m%d-%H%M 会让左上角徽标显示 v1.0、并破坏在线更新链的
 # current 推断（两处都取 FileVersion 前两段）；此前 2.x 版本号依赖发布链
 # rebuild 脚本后处理回写，全量重打包会丢失。发版时手动递增 CLIENT_VER。
-CLIENT_VER = "2.39"
+CLIENT_VER = "2.40"
 # A release pins this timestamp so the committed VERSIONINFO matches the EXE.
 BUILD_TIME = datetime.fromtimestamp(int(os.environ['SOURCE_DATE_EPOCH'])) if os.environ.get('SOURCE_DATE_EPOCH') else datetime.now()
 VER_STR = "{0}.{1}".format(CLIENT_VER, BUILD_TIME.strftime("%Y.%m%d-%H%M"))

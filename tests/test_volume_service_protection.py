@@ -33,6 +33,37 @@ def session(unit='demo.service'):
 
 
 class ProtectedServicesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_volume_one_chooses_first_real_mount_and_filters_recovery(self):
+        s = session()
+        mounts = [{'target': p, 'source': '/dev/test', 'maj:min': '253:2'} for p in ('/home', '/volume10', '/volume2')]
+        s._tool_run.side_effect = lambda cmd: json.dumps({'filesystems': mounts}) if cmd.startswith('findmnt -J') else ''
+        s._sudo_run.return_value = SimpleNamespace(stdout='', stderr='', returncode=0)
+        wanted = dict(unit='ok.service', mount='/volume2', device='253:2')
+        s.volume_recovery.return_value = [wanted, dict(wanted, mount='/volume10'), dict(wanted, device='253:5')]
+        result = await s.volume_occupants('')
+        self.assertEqual(result['mounts'], ['/volume2', '/volume10'])
+        self.assertEqual(result['mount'], '/volume2')
+        self.assertEqual(result['recovery'], [wanted])
+
+    async def test_login_scope_never_stops(self):
+        s = session('session-42.scope')
+        self.assertFalse((await s.volume_service_ctl('session-42.scope', 'stop', '/volume1', 'scan'))['ok'])
+        s._tool_run.assert_not_awaited()
+        s.volume_recovery.assert_not_awaited()
+
+    async def test_recovery_requires_same_volume_device_and_operation(self):
+        for unit in ('demo.service', 'nfs:exports'):
+            old = dict(unit=unit, mount='/volume1', device='253:1', stopped_at=123, entries=[])
+            for changed, device in [({'mount':'/volume2'},'253:1'),({'device':'253:2'},'253:1'),
+                                    ({'stopped_at':456},'253:1'),({},'253:8')]:
+                s = session(unit)
+                s.volume_scans['scan']['recovery'] = [old]
+                s.volume_recovery.return_value = [dict(old, **changed)]
+                s._tool_run.return_value = device
+                result = await s.volume_service_ctl(unit, 'start', '/volume1', 'scan')
+                self.assertFalse(result['ok'], result)
+                self.assertTrue(all(c.args[0].startswith('findmnt ') for c in s._tool_run.call_args_list))
+
     async def test_every_critical_unit_rejects_direct_stop_before_remote_access(self):
         units = CRITICAL + ('sshd.service', 'redis.service', 'systemd-networkd.service',
                             'ssh@alternate.service', 'redis-server@cache.service', 'ctl_serv@backup.service')

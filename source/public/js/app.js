@@ -166,19 +166,19 @@
   function applyReconnectedSession(sid, data) {
     const session = sessions[sid];
     if (!session || session.stopRequested || !data || data.sid !== sid) return;
-    const oldToken = session.toolToken;
     Object.assign(session, data);
-    if (oldToken !== session.toolToken) {
-      try { Tool.onReconnect(sid); } catch (e) {}
-      if (sid === current) window.BackgroundTasks?.onSessionChange();
-    }
+    invalidatePanels(sid);
+    session.sftpStopped = false;
+    Tool.onReconnect(sid);
     if (sid === current) {
+      window.BackgroundTasks?.onSessionChange();
       try { DeviceInfo.setSessionStatus(session.status); } catch (e) {}
     }
     render();
   }
   window.addEventListener('sessionreconnected', ev => {
     applyReconnectedSession(ev.detail?.sid, ev.detail?.data);
+    bindFiles(ev.detail?.sid);
   });
 
   // 后端在连接成功 / sudo 提权完成后主动推送的设备信息，立即渲染到面板
@@ -975,7 +975,7 @@
       Status.toast("读取连接信息失败", err.message, "err");
       return;
     }
-    showEditConnModal(sid, cur);
+    if (sessions[sid] === s) showEditConnModal(sid, cur);
   }
 
   function showEditConnModal(sid, cur) {
@@ -1077,6 +1077,9 @@
       const btn = ov.querySelector("#ec-submit");
       btn.disabled = true;
       btn.textContent = "连接中…";
+      const owner = sessions[sid];
+      if (!owner) return;
+      const revision = owner.actionVersion;
       try {
         const resp = await fetch(`/api/sessions/${encodeURIComponent(sid)}/edit-info`, {
           method: "POST",
@@ -1087,20 +1090,22 @@
         if (!j.ok) throw new Error(j.message);
         close();
         // 成功：后端已沿用旧 sid 替换会话对象，前端同步内存并重连终端与面板
-        const old = sessions[sid] || {};
-        sessions[sid] = { ...old, ...j.data };
-        try { Tool.onReconnect(sid); } catch (e) {}
+        if (sessions[sid] !== owner || owner.actionVersion !== revision) return;
+        const changed = ['host','port','username'].some(k => owner[k] !== j.data[k]);
+        sessions[sid] = { ...owner, ...j.data, stopRequested:false, sftpStopped:false };
+        invalidatePanels(sid);
+        if (changed) {
+          Tool.drop(sid);
+          if (current === sid) Tool.show(sid);
+        } else Tool.onReconnect(sid);
         render();
         TermMgr.reconnect(sid);
         const rs = sessions[sid];
-        if (!(rs && rs.lightMode)) {
-          if (rs && rs.sftpAvailable === false && rs.sftpAuto === false) renderSftpNotConnected(sid);
-          else SFTP.open(sid, { defaultShellView: !(rs && rs.username === "root") });
-        }
+        bindFiles(sid);
         if (sid === current) {
           document.getElementById("term-title").textContent = `终端 — ${rs.name} (${rs.username}@${rs.host}:${rs.port})`;
           try { DeviceInfo.setSid(sid, rs.status); } catch (e) {}
-          try { delete smartCache[sid]; } catch (e) {}  // 换机器了：旧机器的 SMART 缓存作废
+          window.BackgroundTasks?.onSessionChange();
         }
         Status.toast("连接信息已更新", `${rs.name} (${rs.host}:${rs.port})`, "ok");
       } catch (err) {
@@ -1113,7 +1118,15 @@
 
 
   let current = null;
+  function invalidatePanels(sid) {
+    SFTP.drop(sid);
+    DeviceInfo.drop(sid);
+    delete smartCache[sid]; delete servicesCache[sid];
+    if (sid === current) resetChecks();
+  }
   function selectSession(sid) {
+    if (!sessions[sid]) return;
+    if (sid !== current) resetChecks();
     current = sid;
     window.__currentSid = sid;
     window.BackgroundTasks?.onSessionChange();
@@ -1124,6 +1137,20 @@
     document.getElementById("term-title").textContent = `终端 — ${s.name} (${s.username}@${s.host}:${s.port})`;
     TermMgr.attach(sid);
     TermMgr.show(sid);
+    bindFiles(sid);
+    try { DeviceInfo.setSid(sid, s.status); } catch (e) {}
+    try { Tool.show(sid); } catch (e) {}
+    document.getElementById('tab-' + (s.detailTab || 'device'))?.click();
+    try { smartOnSessionChange(); } catch (e) {}
+  }
+
+  function bindFiles(sid) {
+    const s = sessions[sid];
+    if (!s || sid !== current) return;
+    if (s.stopRequested || s.status === 'closed' || s.status === 'error') {
+      SFTP.setSid(null);
+      return;
+    }
     // v1.45：轻量连接会话未建立 SFTP 通道，文件面板直接置为不可用状态，
     // 不发起列目录请求（否则会触发「SFTP 不可用/错误」toast）
     if (s && s.lightMode) {
@@ -1134,7 +1161,7 @@
       if (ltList) ltList.innerHTML = '<div class="sftp-empty">轻量连接（仅终端）：此会话未建立 SFTP 通道，不支持文件浏览 / 传输。</div>';
       if (ltPath) ltPath.value = "";
       if (ltFoot) ltFoot.textContent = "轻量连接（仅终端）";
-    } else if (s && s.sftpAvailable === false && s.sftpAuto === false) {
+    } else if (s.sftpStopped || (s.sftpAvailable === false && s.sftpAuto === false)) {
       // v1.70：设置里关闭了「SFTP 默认连接」的新会话——文件面板置为未连接态，
       // 提供「连接 SFTP」手动入口；不发起列目录请求（后端 SFTP 通道未建立会报错）。
       renderSftpNotConnected(sid);
@@ -1142,13 +1169,13 @@
       // v1.48：root 直登会话默认普通 SFTP 视图（终端视图 find -printf 旧系统 BusyBox 不支持）
       SFTP.open(sid, { defaultShellView: !(s.username === "root") });
     }
-    try { DeviceInfo.setSid(sid, s.status); } catch (e) {}
-    try { Tool.show(sid); } catch (e) {}  // 切换会话时恢复该会话独立的工具面板（保留各自进度）
-    // A connection first opens on Device. An existing session keeps the panel
-    // explicitly chosen for it, independently of the other sessions.
-    document.getElementById('tab-' + (s.detailTab || 'device'))?.click();
-    try { smartOnSessionChange(); } catch (e) {}  // v1.43：硬盘健康弹窗跟随切换到当前机器的数据
   }
+  window.addEventListener('sftpstopped', ({detail:{sid,token}}) => {
+    const s = sessions[sid];
+    if (!s || (s.toolToken || '') !== token) return;
+    s.sftpAvailable = false; s.sftpStopped = true;
+    bindFiles(sid);
+  });
   // v2.22：供快照标签关闭后恢复真实会话
   window.__selectSessionExternal = selectSession;
 
@@ -1161,7 +1188,7 @@
     const ltFoot = document.getElementById("sftp-foot");
     if (ltList) {
       ltList.innerHTML =
-        '<div class="sftp-empty">SFTP 未连接（设置中已关闭「SFTP 默认连接」，仅对设置后的新连接生效）。</div>'
+        '<div class="sftp-empty">SFTP 未连接</div>'
         + '<div class="sftp-empty"><button class="btn btn-sm" id="sftp-manual-connect">🔌 连接 SFTP</button></div>';
       const btn = document.getElementById("sftp-manual-connect");
       if (btn) btn.addEventListener("click", () => manualConnectSftp(sid));
@@ -1172,19 +1199,26 @@
 
   // v1.70：手动为当前会话建立 SFTP 通道（后端 POST /api/sessions/{sid}/sftp-enable）
   async function manualConnectSftp(sid) {
+    const owner = sessions[sid], token = owner?.toolToken;
+    if (!owner || owner.enabling || current !== sid) return;
+    const valid = () => sessions[sid] === owner && owner.toolToken === token && !owner.stopRequested;
+    owner.enabling = true;
     const footEl = document.getElementById("sftp-foot");
     if (footEl) footEl.textContent = "SFTP 连接中…";
     try {
-      const r = await fetch("/api/sessions/" + encodeURIComponent(sid) + "/sftp-enable", { method: "POST" });
+      const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/sftp-enable?token=${encodeURIComponent(token || '')}`, {method:'POST'});
       const j = await r.json();
       if (!j.ok) throw new Error(j.message);
-      if (sessions[sid]) sessions[sid].sftpAvailable = true;
-      SFTP.open(sid, { defaultShellView: !(sessions[sid] && sessions[sid].username === "root") });
+      if (!valid()) return;
+      owner.sftpAvailable = true; owner.sftpStopped = false;
+      if (current !== sid) return;
+      bindFiles(sid);
       Status.toast("SFTP 已连接", "文件传输面板已就绪", "ok");
     } catch (e) {
+      if (!valid() || current !== sid) return;
       if (footEl) footEl.textContent = "SFTP 连接失败：" + e.message;
       Status.toast("SFTP 连接失败", e.message, "err");
-    }
+    } finally { owner.enabling = false; }
   }
 
   async function sessionActionRequest(url, method) {
@@ -1210,6 +1244,9 @@
     s.actionVersion = (s.actionVersion || 0) + 1;
     s.status = "closed";
     TermMgr.stop(sid);
+    SFTP.drop(sid);
+    Tool.pause(sid);
+    if (current === sid) { SFTP.setSid(null); resetChecks(); }
     try { DeviceInfo.cancelRefresh(sid); } catch (e) {}
     if (sid === current) { try { DeviceInfo.setSessionStatus("closed"); } catch (e) {} }
     render();
@@ -1223,7 +1260,6 @@
     try {
       await sessionActionRequest("/api/sessions/" + encodeURIComponent(sid) + "/stop", "POST");
       if (sessions[sid] !== s || s.actionVersion !== actionVersion) return;
-      try { Tool.drop(sid); } catch (e) {}  // 停止后清理该会话独立的工具状态
       if (sid === current) { try { DeviceInfo.setSessionStatus("closed"); } catch (e) {} }
       Status.toast("已停止", `${sessions[sid].name} 连接已停止`, "ok");
     } catch (e) {
@@ -1250,11 +1286,7 @@
       if (typeof j.data.sftpAuto === "boolean") sessions[sid].sftpAuto = j.data.sftpAuto;
       TermMgr.reconnect(sid);
       // v1.48：轻量连接不触发文件面板；v1.70：关闭默认连接的会话重连后仍为未连接态；root 直登默认普通 SFTP 视图
-      const rs = sessions[sid];
-      if (!(rs && rs.lightMode)) {
-        if (rs && rs.sftpAvailable === false && rs.sftpAuto === false) renderSftpNotConnected(sid);
-        else SFTP.open(sid, { defaultShellView: !(rs && rs.username === "root") });
-      }
+      bindFiles(sid);
       if (sid === current) { try { DeviceInfo.setSessionStatus(j.data.status); } catch (e) {} }
       render();
       Status.toast("已重连", `${j.data.name} (${j.data.host}:${j.data.port})`, "ok");
@@ -1284,9 +1316,14 @@
     persistOrder();
     TermMgr.dispose(sid);
     try { Tool.drop(sid); } catch (e) {}  // 删除会话后清理独立的工具状态
-    try { delete smartCache[sid]; } catch (e) {}  // v1.43：清理该机器的 SMART 缓存
-    if (current === sid) current = Object.keys(sessions)[0] || null;
-    if (current) selectSession(current); else { render(); document.getElementById("term-title").textContent = "终端"; SFTP.setSid(null); try { DeviceInfo.setSid(null, "closed"); } catch (e) {} }
+    invalidatePanels(sid);
+    if (current !== sid) { render(); return; }
+    const next = orderedIds()[0];
+    if (next) { selectSession(next); return; }
+    current = window.__currentSid = null;
+    window.BackgroundTasks?.onSessionChange();
+    render(); document.getElementById('term-title').textContent = '终端';
+    SFTP.setSid(null); DeviceInfo.setSid(null,'closed');
   }
 
   function escapeHtml(s) {
@@ -2292,6 +2329,35 @@
   }
   const servicesModal = document.getElementById("services-modal");
   const servicesCache = {};  // v1.74: sid -> { html, summaryText, summaryCls } 最后一次成功结果
+  const pendingChecks = new Map();
+  function resetCheck(kind) {
+    pendingChecks.get(kind)?.abort();
+    pendingChecks.delete(kind);
+    const btn = document.getElementById(`${kind}-check`);
+    btn.classList.remove('loading');
+    btn.disabled = false;
+  }
+  function resetChecks() {
+    for (const kind of ['services', 'smart']) {
+      resetCheck(kind);
+      document.getElementById(`${kind}-modal`).classList.remove('show');
+      document.getElementById(`${kind}-result`).replaceChildren();
+      document.getElementById(`${kind}-summary`).textContent = '';
+    }
+  }
+  function startCheck(kind, sid) {
+    const owner = sessions[sid], token = owner.toolToken;
+    const ctrl = new AbortController();
+    pendingChecks.set(kind, ctrl);
+    const btn = document.getElementById(`${kind}-check`);
+    btn.classList.add('loading');
+    btn.disabled = true;
+    return {
+      valid: () => current === sid && sessions[sid] === owner && owner.toolToken === token && pendingChecks.get(kind) === ctrl,
+      request: () => fetch(`/api/${kind}?` + new URLSearchParams({sid, token: token || ''}), {signal: ctrl.signal}),
+      finish: () => { if (pendingChecks.get(kind) === ctrl) resetCheck(kind); },
+    };
+  }
   function openServicesModal() {
     if (!current) {
       Status.toast("请先选择会话", "左侧选择已连接的 NAS 会话后再检测", "warn");
@@ -2302,7 +2368,7 @@
     document.getElementById("services-result").innerHTML =
       '<div class="srv-empty">点击「开始检测」扫描当前会话所连 NAS。</div>';
   }
-  function closeServicesModal() { servicesModal.classList.remove("show"); }
+  function closeServicesModal() { resetCheck('services'); servicesModal.classList.remove("show"); }
   document.getElementById("btn-services").addEventListener("click", openServicesModal);
   document.getElementById("services-close").addEventListener("click", closeServicesModal);
   document.getElementById("services-cancel").addEventListener("click", closeServicesModal);
@@ -2311,13 +2377,15 @@
       Status.toast("请先选择会话", "左侧选择已连接的 NAS 会话后再检测", "warn");
       return;
     }
+    const sid = current, check = startCheck('services', sid);
     const box = document.getElementById("services-result");
     const summary = document.getElementById("services-summary");
     box.innerHTML = '<div class="srv-empty">检测中…（通过 sudo 执行 systemctl / docker 等）</div>';
     summary.textContent = "";
     try {
-      const r = await fetch("/api/services?sid=" + encodeURIComponent(current));
+      const r = await check.request();
       const j = await r.json();
+      if (!check.valid()) return;
       if (!j.ok) throw new Error(j.message);
       const d = j.data || {};
       const svc = d.services || [];
@@ -2364,11 +2432,21 @@
         const notesEls = box.querySelectorAll(".srv-note");
         notes.forEach((n, i) => { if (notesEls[i]) notesEls[i].textContent = "· " + n; });
       }
-      // v1.74：缓存本次成功结果，断连失败时恢复展示
-      servicesCache[current] = { html: box.innerHTML, summaryText: summary.textContent, summaryCls: summary.className };
+      if (d.complete === false) {
+        summary.textContent = '检测未完成' + (svc.length ? `，已发现 ${svc.length} 个异常` : '');
+        summary.className = 'srv-summary bad';
+        if (!svc.length) {
+          const empty = box.querySelector('.srv-empty');
+          empty.className = 'srv-empty bad';
+          empty.textContent = '部分检查未完成，请稍后重试。';
+        }
+        return;
+      }
+      servicesCache[sid] = { html: box.innerHTML, summaryText: summary.textContent, summaryCls: summary.className };
     } catch (e) {
+      if (!check.valid()) return;
       // v1.74：失败时置顶断连提示 + 恢复上次成功数据（有缓存时）
-      const c = servicesCache[current];
+      const c = servicesCache[sid];
       if (c) {
         box.innerHTML = srvBannerHtml() + c.html;
         summary.textContent = c.summaryText;
@@ -2378,7 +2456,7 @@
         summary.textContent = "检测失败";
         summary.className = "srv-summary bad";
       }
-    }
+    } finally { check.finish(); }
   });
 
   // ---------- SMART 硬盘健康检测（v1.39 新增；v1.43 按会话独立显示） ----------
@@ -2654,7 +2732,7 @@
     smartModal.classList.add("show");
     smartShowSession();
   }
-  function closeSmartModal() { smartModal.classList.remove("show"); }
+  function closeSmartModal() { resetCheck('smart'); smartModal.classList.remove("show"); }
   document.getElementById("btn-smart").addEventListener("click", openSmartModal);
   document.getElementById("smart-close").addEventListener("click", closeSmartModal);
   document.getElementById("smart-cancel").addEventListener("click", closeSmartModal);
@@ -2663,26 +2741,22 @@
       Status.toast("请先选择会话", "左侧选择已连接的 NAS 会话后再检测", "warn");
       return;
     }
-    // v1.49d: 按钮 loading 态——转圈 + 禁用，检测完成后恢复（否则用户以为没点上）
-    const btn = document.getElementById("smart-check");
-    if (btn.classList.contains("loading")) return;  // 防重复点击
-    btn.classList.add("loading");
-    btn.disabled = true;
-    const sid = current;  // 固定发起检测的会话：中途切机器不串数据
+    const sid = current, check = startCheck('smart', sid);
     const box = document.getElementById("smart-result");
     const summary = document.getElementById("smart-summary");
     box.innerHTML = `<div class="srv-empty">检测中…（${escapeHtml(smartMachineLabel(sid))} · 通过 sudo 执行 smartctl，逐盘读取 SMART + FARM 数据）</div>`;
     summary.textContent = "";
     try {
-      const r = await fetch("/api/smart?sid=" + encodeURIComponent(sid));
+      const r = await check.request();
       const j = await r.json();
+      if (!check.valid()) return;
       if (!j.ok) throw new Error(j.message);
       const d = j.data || {};
       smartCache[sid] = { data: d, ts: Date.now() };
       // 检测期间用户可能已切到其他会话：只在仍停留在发起会话时才渲染
       if (current === sid) smartRenderResult(d, sid);
     } catch (e) {
-      if (current === sid) {
+      if (check.valid()) {
         // v1.74：失败时置顶断连提示 + 恢复该机器上次成功数据（smartCache 按会话独立）
         const cached = smartCache[sid];
         if (cached) {
@@ -2697,8 +2771,7 @@
         }
       }
     } finally {
-      btn.classList.remove("loading");
-      btn.disabled = false;
+      check.finish();
     }
   });
 

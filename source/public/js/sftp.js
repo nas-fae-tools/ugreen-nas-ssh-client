@@ -1,13 +1,14 @@
 /* SFTP 文件传输面板 */
 const SFTP = (() => {
-  let sid = null;
-  let path = "/";
-  let items = [];
-  let selected = null;
-  let useShell = false;
-  let shellHintSids = new Set(); // 已对哪些 sid 提示过「可开终端视图」
-  // 按会话缓存文件列表状态：切换会话来回切时不重置、不白屏
-  const sessionCache = {}; // sid -> { path, useShell, items }
+  const states = new Map();
+  let active = null, picker = null;
+  const info = sid => window.__toolSessionInfo?.(sid) || {};
+  const valid = s => !!s && states.get(s.sid) === s && (info(s.sid).toolToken || '') === s.token;
+  const visible = s => valid(s) && active === s;
+  const params = (s, extra = {}) => new URLSearchParams({sid:s.sid, token:s.token, ...extra});
+  const locationOf = s => ({path:s.path, shell:s.shell ? '1' : '0'});
+  const fullPath = (s, name) => s.path.replace(/\/$/, '') + '/' + name;
+  const current = s => visible(s) && !s.loading && s.ready;
 
   const listEl = document.getElementById("sftp-list");
   const pathEl = document.getElementById("sftp-path");
@@ -25,7 +26,7 @@ const SFTP = (() => {
   });
   listEl.addEventListener("drop", (e) => {
     listEl.classList.remove("drag-over");
-    if (!sid) { Status.toast("提示", "请先选择一个已连接的会话", "info"); return; }
+    if (!current(active)) { Status.toast('提示', '请先打开可用目录', 'info'); return; }
     const files = e.dataTransfer.files;
     if (!files || files.length === 0) return;
     if (files.length > 1) {
@@ -47,66 +48,98 @@ const SFTP = (() => {
     return d.toLocaleString();
   }
 
-    async function load(p) {
-    if (!sid) return;
-    path = p || path;
-    pathEl.value = path;
-    footEl.textContent = "加载中…";
+  async function api(url, options = {}) {
+    const r = await fetch(url, options);
+    const text = await r.text();
+    let j;
+    try { j = JSON.parse(text); } catch { throw new Error(text || '连接已中断'); }
+    if (!j.ok) throw new Error(j.message || '操作失败');
+    return j.data;
+  }
+
+  function paintProgress() {
+    const job = active?.job?.cancelled ? null : active?.job;
+    document.getElementById('sftp-progress').hidden = !job;
+    if (!job) return;
+    document.getElementById('sp-name').textContent = '上传中… ' + job.file.name;
+    const pct = job.file.size ? Math.min(99,Math.floor(job.written * 100 / job.file.size)) : 0;
+    document.getElementById('sp-fill').style.width = pct + '%';
+    document.getElementById('sp-info').textContent = job.written === job.file.size ? '正在确认…' : pct + '%';
+    document.getElementById('sp-cancel').onclick = job.cancel;
+  }
+
+  function paint() {
+    const s = active;
+    pathEl.value = s?.requested || s?.path || '';
+    shellViewCheck.checked = !!(s?.requestedShell ?? s?.shell);
+    footEl.textContent = s?.message || '';
+    for (const id of ['sftp-mkdir','sftp-up','sftp-down']) document.getElementById(id).disabled = !current(s);
+    paintProgress();
+    render();
+  }
+
+  async function load(path, shell = active?.shell, s = active) {
+    if (!valid(s)) return;
+    path ||= s.path;
+    const sequence = ++s.sequence;
+    s.request?.abort();
+    const controller = s.request = new AbortController();
+    const latest = () => valid(s) && sequence === s.sequence;
+    s.loading = true; s.requested = path; s.requestedShell = shell; s.message = '加载中…';
+    if (visible(s)) paint();
     try {
-      const shellParam = useShell ? "&shell=1" : "";
-      const r = await fetch(`/api/sftp/list?sid=${encodeURIComponent(sid)}&path=${encodeURIComponent(path)}${shellParam}`);
-      const j = await r.json();
-      if (!j.ok) throw new Error(j.message);
-      items = j.data.items;
-      selected = null;
-      render();
-      // 回写该会话的缓存（路径/视图/列表），供来回切换时恢复
-      if (sid) sessionCache[sid] = { path, useShell, items: items.slice() };
-      const viewLabel = useShell ? "（终端视图）" : "";
-      footEl.textContent = `${items.length} 项 ${viewLabel}`;
-      // 自动提醒：/ 下若缺少常见系统目录，很可能是 NAS 的 SFTP 被隔离
-      if (!useShell && path === "/" && sid && !shellHintSids.has(sid)) {
-        const sysDirs = ["bin", "etc", "usr", "lib", "dev", "proc", "sys", "tmp", "var", "root", "sbin"];
-        const hasSys = items.some((it) => sysDirs.includes(it.name));
-        if (!hasSys && items.length > 0) {
-          shellHintSids.add(sid);
-          Status.toast("目录视图不一致？", "SFTP 看到的 / 与终端不同，可尝试开启「终端视图」", "info");
+      for (let attempt = 0; attempt < 2; ++attempt) {
+        try {
+          const data = await api('/api/sftp/list?' + params(s,{path,shell:shell?'1':'0'}), {signal:controller.signal});
+          if (!latest()) return;
+          if (path !== s.path || shell !== s.shell || !data.items.some(it=>it.name===s.selected)) s.selected = null;
+          Object.assign(s,{path,shell,items:data.items,ready:true,message:`${data.items.length} 项${shell?'（终端视图）':''}`});
+          if (visible(s) && !shell && path === '/' && !s.hinted && s.items.length &&
+              !s.items.some(it=>['bin','etc','usr','lib','dev','proc','sys','tmp','var','root','sbin'].includes(it.name))) {
+            s.hinted = true;
+            Status.toast('目录视图不一致？','SFTP 看到的 / 与终端不同，可尝试开启「终端视图」','info');
+          }
+          break;
+        } catch (e) {
+          if (!latest()) return;
+          const unavailable = shell ? /需要密码/.test(e.message) : /SFTP 未就绪|SFTP 子系统|未提供 SFTP/.test(e.message);
+          if (attempt || !unavailable) throw e;
+          shell = !shell;
+          if (visible(s)) Status.toast('切换文件视图',shell?'SFTP 不可用，尝试终端视图':'终端视图需要密码，尝试普通 SFTP','info');
         }
       }
     } catch (e) {
-      // 若是因为未填密码导致终端视图不可用，自动回退到普通视图
-      if (useShell && /需要密码/.test(e.message)) {
-        useShell = false;
-        if (shellViewCheck) shellViewCheck.checked = false;
-        Status.toast("已切换普通视图", "终端视图需要密码，已回退到普通 SFTP（目录可能不同）", "info");
-        return load(path);  // 用普通视图重试一次
+      if (!latest()) return;
+      s.message = '加载失败：' + e.message;
+      if (visible(s)) Status.toast('SFTP 错误',e.message,'err');
+    } finally {
+      if (latest()) {
+        Object.assign(s,{loading:false,requested:null,requestedShell:null,request:null});
+        if (visible(s)) paint();
       }
-      // 若 SFTP 子系统不可用（后端未建立 SFTP 通道），自动切到终端视图重试
-      if (!useShell && /SFTP 未就绪|SFTP 子系统|未提供 SFTP/.test(e.message)) {
-        useShell = true;
-        if (shellViewCheck) shellViewCheck.checked = true;
-        Status.toast("SFTP 不可用", "已自动切换到终端视图（需密码）进行文件浏览/传输", "warn", 10000);
-        return load(path);  // 用终端视图重试一次
-      }
-      footEl.textContent = "加载失败：" + e.message;
-      Status.toast("SFTP 错误", e.message, "err");
     }
   }
 
   function render() {
-    if (!sid) {
+    const s = active;
+    if (!s) {
       listEl.innerHTML = '<div class="sftp-empty">请先在左侧选择一个已连接的会话。</div>';
       return;
     }
-    if (!items.length) {
+    if (!s.ready || (s.loading && (s.requested !== s.path || s.requestedShell !== s.shell))) {
+      listEl.textContent = s.loading ? '加载中…' : s.message;
+      return;
+    }
+    if (!s.items.length) {
       listEl.innerHTML = '<div class="sftp-empty">空目录</div>';
       return;
     }
     listEl.innerHTML = "";
-    items.forEach((it) => {
+    s.items.forEach((it) => {
       const row = document.createElement("div");
       row.className = "sftp-row" + (it.is_dir ? " dir" : " file");
       row.dataset.name = it.name;
+      row.classList.toggle('selected',s.selected===it.name);
       row.innerHTML =
         `<span class="ic">${it.is_dir ? "📁" : "📄"}</span>` +
         `<span class="nm"></span>` +
@@ -114,12 +147,13 @@ const SFTP = (() => {
         `<span class="mt">${fmtTime(it.mtime)}</span>`;
       row.querySelector(".nm").textContent = it.name;
       row.addEventListener("click", () => {
+        if (!current(s)) return;
         document.querySelectorAll(".sftp-row.selected").forEach((e) => e.classList.remove("selected"));
         row.classList.add("selected");
-        selected = it.name;
+        s.selected = it.name;
       });
       row.addEventListener("dblclick", () => {
-        if (it.is_dir) load((path.replace(/\/$/, "")) + "/" + it.name);
+        if (current(s) && it.is_dir) load(fullPath(s,it.name));
       });
       // 文件支持拖拽下载：WebView2 不支持把文件原生拖出到 Windows 资源管理器，
       // 因此统一改为「拖出文件行 → 释放时弹出另存为对话框」下载该文件。
@@ -127,7 +161,8 @@ const SFTP = (() => {
         row.draggable = true;
         row.title = "拖动文件即可下载（弹出保存对话框选择本地位置）";
         row.addEventListener("dragstart", (e) => {
-          selected = it.name;  // 提前选中，dragend 的 download 会用到
+          if (!current(s)) { e.preventDefault(); return; }
+          s.selected = it.name;
           try {
             e.dataTransfer.setData("text/plain", it.name);
           } catch (e) {}
@@ -135,265 +170,157 @@ const SFTP = (() => {
         });
         row.addEventListener("dragend", () => {
           // 从文件行拖出即视为「想下载」，直接弹出保存对话框
-          SFTP.download();
+          if (current(s) && s.selected === it.name) SFTP.download();
         });
       }
       listEl.appendChild(row);
     });
   }
 
-  function open(s, opts) {
-    sid = s;
-    const cached = sessionCache[s];
-    if (cached) {
-      // 该会话之前打开过：恢复到上次停留的目录与视图，并即时渲染缓存列表（不白屏）
-      path = cached.path || "/";
-      useShell = cached.useShell !== false;
-      items = cached.items ? cached.items.slice() : [];
-      if (shellViewCheck) shellViewCheck.checked = useShell;
-      selected = null;
-      render();
-      footEl.textContent = "恢复中…";
-      // 后台静默刷新，拿到最新列表
-      load(path);
-    } else {
-      // 首次打开：默认开启「终端视图」，使文件面板与 sudo -i 终端看到的是同一套 root 文件系统。
-      // v1.48：root 账号直登的会话默认改用普通 SFTP 视图——root 无需 sudo 提权，
-      // 且终端视图的 find -printf 在旧系统（UGOS，BusyBox find）上不支持会报错。
-      useShell = !(opts && opts.defaultShellView === false);
-      if (shellViewCheck) shellViewCheck.checked = useShell;
-      load("/");
-    }
-  }
-  // v1.97：停止 SFTP 通道（优雅 exit，SSH 连接保持；停止后给出「连接 SFTP」重连入口）
-  async function stopSftp() {
-    footEl.textContent = "SFTP 停止中…";
-    try {
-      const r = await fetch("/api/sessions/" + encodeURIComponent(sid) + "/sftp-stop", { method: "POST" });
-      const j = await r.json();
-      if (!j.ok) throw new Error(j.message);
-      listEl.innerHTML = '<div class="sftp-empty">SFTP 通道已停止（终端连接保持）。</div>'
-        + '<div class="sftp-empty"><button class="btn btn-sm" id="sftp-manual-connect">🔌 连接 SFTP</button></div>';
-      footEl.textContent = "SFTP 已停止 — 重新连接可随时恢复";
-      const btn = document.getElementById("sftp-manual-connect");
-      if (btn) btn.addEventListener("click", async () => {
-        footEl.textContent = "SFTP 连接中…";
-        try {
-          await fetch("/api/sessions/" + encodeURIComponent(sid) + "/sftp-enable", { method: "POST" });
-          open(sid, {});
-        } catch (e) {
-          footEl.textContent = "SFTP 连接失败：" + (e.message || e);
-        }
-      });
-      if (window.Status) Status.toast("SFTP 已停止", "终端连接保持，可随时重新连接", "ok");
-    } catch (e) {
-      footEl.textContent = "SFTP 停止失败：" + (e.message || e);
-      if (window.Status) Status.toast("SFTP 停止失败", e.message || String(e), "err");
-    }
+  function drop(sid) {
+    const s = states.get(sid);
+    if (!s) return;
+    states.delete(sid);
+    s.request?.abort();
+    s.job?.cancel();
+    if (active === s) setSid(null);
   }
 
-  function setSid(s) { sid = s; }
-  function refresh() { load(path); }
-  function updir() {
-    if (path === "/") return;
-    const parts = path.replace(/\/$/, "").split("/");
-    parts.pop();
-    load((parts.join("/") || "/"));
+  function setSid(sid) {
+    active = states.get(sid) || null;
+    paint();
   }
-  function goto() { load(pathEl.value.trim() || "/"); }
+
+  function open(sid, opts) {
+    const token = info(sid).toolToken || '';
+    if (states.get(sid)?.token !== token) drop(sid);
+    if (!states.has(sid)) states.set(sid,{sid,token,path:'/',items:[],shell:opts?.defaultShellView !== false,sequence:0});
+    active = states.get(sid);
+    load(active.path);
+  }
+
+  async function stopSftp() {
+    const s = active;
+    if (!valid(s) || s.stopping) return;
+    s.stopping = true;
+    footEl.textContent = 'SFTP 停止中…';
+    try {
+      await api(`/api/sessions/${encodeURIComponent(s.sid)}/sftp-stop?${params(s)}`,{method:'POST'});
+      if (!valid(s)) return;
+      const show = visible(s);
+      drop(s.sid);
+      window.dispatchEvent(new CustomEvent('sftpstopped',{detail:{sid:s.sid,token:s.token}}));
+      if (show) Status.toast('SFTP 已停止','终端连接保持，可随时重新连接','ok');
+    } catch(e) { notify(s,'SFTP 停止失败',e.message,'err'); }
+    finally { s.stopping = false; }
+  }
+
+  function notify(s,title,message,kind) {
+    if (!valid(s)) return;
+    s.message = message;
+    if (visible(s)) { footEl.textContent = message; Status.toast(title,message,kind); }
+  }
+  function refresh() { if (active) load(active.path); }
+  function updir() { if (active && active.path !== '/') load(active.path.replace(/\/?[^/]+\/?$/, '') || '/'); }
+  function goto() { if (active) load(pathEl.value.trim() || '/'); }
+  function setShellView(on) { if (active) load(active.path, !!on); }
 
   async function mkdir() {
-    const name = prompt("新建文件夹名称：");
-    if (!name) return;
-    const full = (path.replace(/\/$/, "")) + "/" + name;
-    footEl.textContent = "创建中…";
-    const shellParam = useShell ? "&shell=1" : "";
+    const s = active;
+    if (!current(s)) return;
+    const name = prompt('新建文件夹名称：');
+    if (!name || !current(s)) return;
+    const target = {...locationOf(s),path:fullPath(s,name)};
     try {
-      const r = await fetch(`/api/sftp/mkdir?sid=${encodeURIComponent(sid)}&path=${encodeURIComponent(full)}${shellParam}`, { method: "POST" });
-      const j = await r.json();
-      if (!j.ok) throw new Error(j.message);
-      Status.toast("成功", "已创建 " + full, "ok");
-      load(path);
-    } catch (e) {
-      Status.toast("创建失败", e.message, "err");
-      footEl.textContent = "创建失败：" + e.message;
-    }
+      await api('/api/sftp/mkdir?' + params(s,target),{method:'POST'});
+      notify(s,'成功','已创建 ' + target.path,'ok');
+      if (valid(s) && !s.loading) load(s.path,s.shell,s);
+    } catch(e) { notify(s,'创建失败',e.message,'err'); }
   }
 
   function pickFile() {
-    document.getElementById("sftp-file").click();
+    if (!current(active)) return;
+    picker = {s:active,sequence:active.sequence};
+    document.getElementById('sftp-file').click();
   }
-
-  // 上传状态（单文件顺序上传）
-  let uploadCtrl = null; // { upload_id, controller }
-
-  async function doUpload(file) {
-    if (!file || !sid) return;
-    const MAX_UPLOAD_SIZE = 256 * 1024 * 1024; // 256 MB
-    if (file.size > MAX_UPLOAD_SIZE) {
-      Status.toast("文件过大", `暂不支持单次上传超过 ${fmtSize(MAX_UPLOAD_SIZE)} 的文件，请改用其他方式传输。`, "err");
-      footEl.textContent = "已取消上传：文件超过 " + fmtSize(MAX_UPLOAD_SIZE);
-      return;
-    }
-    const full = (path.replace(/\/$/, "")) + "/" + file.name;
-    const shellParam = useShell ? "&shell=1" : "";
-
-    // 显示进度条
-    const progEl = document.getElementById("sftp-progress");
-    const nameEl = document.getElementById("sp-name");
-    const fillEl = document.getElementById("sp-fill");
-    const infoEl = document.getElementById("sp-info");
-    progEl.hidden = false;
-    nameEl.textContent = "上传中… " + file.name;
-    fillEl.style.width = "0%";
-    infoEl.textContent = "0%";
-
-    // 1) 申请上传任务 id（用于取消）
-    let uploadId = "";
-    try {
-      const b = await fetch("/api/sftp/upload/begin", { method: "POST" });
-      const bj = await b.json();
-      if (bj.ok) uploadId = bj.data.upload_id;
-    } catch (e) { /* 忽略，取消功能不可用 */ }
-
-    const controller = new AbortController();
-    uploadCtrl = { upload_id: uploadId, controller };
-
-    // 取消按钮
-    document.getElementById("sp-cancel").onclick = async () => {
-      controller.abort();
-      if (uploadId) {
-        try {
-          await fetch(`/api/sftp/upload/cancel?upload_id=${encodeURIComponent(uploadId)}`, { method: "POST" });
-        } catch (e) {}
-      }
-      progEl.hidden = true;
-      footEl.textContent = "已取消上传：" + file.name;
-      Status.toast("已取消", "上传已取消：" + file.name, "info");
-      uploadCtrl = null;
-    };
-
-    // 读取整个文件并直接作为二进制流上传（避免 FormData 的 multipart boundary 污染文件内容）
-    const buf = await file.arrayBuffer();
-    try {
-      const url =
-        `/api/sftp/upload?sid=${encodeURIComponent(sid)}&path=${encodeURIComponent(full)}${shellParam}` +
-        (uploadId ? `&upload_id=${encodeURIComponent(uploadId)}` : "");
-      const j = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", url);
-        xhr.setRequestHeader("Content-Type", "application/octet-stream");
-        xhr.responseType = "text";
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            const pct = Math.min(90, Math.round((e.loaded / e.total) * 100));
-            fillEl.style.width = pct + "%";
-            infoEl.textContent = pct + "%";
-          }
-        };
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            try {
-              resolve(JSON.parse(xhr.responseText));
-            } catch (err) {
-              reject(new Error("服务器返回异常：" + xhr.responseText.slice(0, 200)));
-            }
-          } else {
-            reject(new Error(`上传失败 (${xhr.status})：${xhr.statusText || "网络错误"}`));
-          }
-        };
-        xhr.onerror = () => reject(new Error("网络错误，请检查连接"));
-        xhr.onabort = () => reject(new Error("AbortError"));
-        xhr.ontimeout = () => reject(new Error("请求超时"));
-        controller.signal.addEventListener("abort", () => { xhr.abort(); });
-        xhr.send(buf);
-        // HTTP 数据已全部发给后端，进入后端写入阶段
-        fillEl.style.width = "90%";
-        infoEl.textContent = "服务器写入中…";
-      });
-      if (j.ok) {
-        if (j.data && j.data.cancelled) {
-          // 已被取消（后端返回）
-          footEl.textContent = "已取消上传：" + file.name;
-          Status.toast("已取消", "上传已取消：" + file.name, "info");
-        } else {
-          // 完成：进度推到 100%
-          fillEl.style.width = "100%";
-          infoEl.textContent = "100%";
-          const savedAs = j.data && j.data.saved_as;
-          if (j.data && j.data.renamed) {
-            Status.toast("已上传（已重命名）", `同名文件已存在，实际保存为 ${savedAs}`, "info");
-            footEl.textContent = `已上传 ${file.name} → ${savedAs}`;
-          } else {
-            Status.toast("成功", "已上传 " + file.name, "ok");
-            footEl.textContent = "已上传 " + file.name;
-          }
-          load(path);
-        }
-      } else {
-        throw new Error(j.message);
-      }
-    } catch (e) {
-      if (e.message === "AbortError" || e.name === "AbortError") {
-        // 前端已处理取消提示
-      } else {
-        Status.toast("上传失败", e.message, "err");
-        footEl.textContent = "上传失败：" + e.message;
-      }
-    } finally {
-      progEl.hidden = true;
-      fillEl.style.width = "0%";
-      if (uploadCtrl && uploadCtrl.upload_id === uploadId) uploadCtrl = null;
-    }
+  function picked(file) {
+    const owner = picker; picker = null;
+    if (owner && current(owner.s) && owner.s.sequence === owner.sequence) upload(file);
   }
 
   async function upload(file) {
-    await doUpload(file);
-  }
-  async function download() {
-    if (!selected) { Status.toast("提示", "请先选中要下载的文件", "info"); return; }
-    const it = items.find((x) => x.name === selected);
-    if (!it || it.is_dir) { Status.toast("提示", "请选择文件（暂不支持整目录下载）", "info"); return; }
-    const full = (path.replace(/\/$/, "")) + "/" + it.name;
-
-    // 先由 pywebview 在主线程弹出系统「另存为」对话框，避免后端线程弹窗失败
-    let localPath = "";
+    const s = active;
+    if (!file || !current(s)) return;
+    if (s.job) return Status.toast('上传中','请等待当前文件上传完成','info');
+    if (file.size > 256 * 1024 * 1024) return notify(s,'文件过大','暂不支持单次上传超过 256 MB 的文件','err');
+    const target = {...locationOf(s),path:fullPath(s,file.name)};
+    const job = s.job = {file, written:0, sequence:s.sequence, controller:new AbortController()};
+    const url = part => '/api/sftp/upload' + part + '?' + params(s,{...target,upload_id:job.id || ''});
+    const cancelRemote = () => api(url('/cancel'),{method:'POST'}).catch(()=>{});
+    job.cancel = () => {
+      if (job.cancelled || s.job !== job) return;
+      job.cancelled = true;
+      job.controller.abort();
+      if (job.id) cancelRemote();
+      notify(s,'已取消','已取消上传：' + file.name,'info');
+      if (visible(s)) document.getElementById('sftp-progress').hidden = true;
+    };
+    const poll = async () => {
+      if (job.cancelled || s.job !== job || !valid(s)) return;
+      try {
+        const data = await api(url('/progress'),{signal:job.controller.signal});
+        job.written = data.written;
+        if (visible(s) && s.job === job && !job.cancelled) paintProgress();
+      } catch { /* Completion and cancellation also retire the progress record. */ }
+      if (s.job === job && !job.cancelled) job.timer = setTimeout(poll,600);
+    };
+    paintProgress();
     try {
-      if (window.pywebview?.api?.pick_save_path) {
-        localPath = await window.pywebview.api.pick_save_path(it.name);
+      const creation = new AbortController();
+      const timeout = setTimeout(() => creation.abort(), 15000);
+      const begin = await api('/api/sftp/upload/begin?' + params(s),{method:'POST',signal:creation.signal})
+        .finally(() => clearTimeout(timeout));
+      job.id = begin.upload_id;
+      if (!job.id) throw new Error('无法创建上传任务');
+      if (job.cancelled || !current(s) || s.sequence !== job.sequence) { cancelRemote(); return; }
+      job.timer = setTimeout(poll,750);
+      // A File is streamed by the browser without allocating a second full-size array.
+      const data = await api(url(''),{method:'POST',body:file,signal:job.controller.signal,
+        headers:{'Content-Type':'application/octet-stream'}});
+      if (job.cancelled || data.cancelled || !valid(s)) return;
+      notify(s,'上传成功',data.renamed ? `同名文件已存在，实际保存为 ${data.saved_as}` : '已上传 ' + file.name,'ok');
+      if (!s.loading) load(s.path,s.shell,s);
+    } catch(e) {
+      if (!job.cancelled) {
+        if (job.id) cancelRemote();
+        notify(s,'上传失败','上传失败：' + e.message,'err');
       }
-    } catch (e) {
-      Status.toast("下载失败", e.message || "无法打开保存对话框", "err");
-      footEl.textContent = "下载失败：" + (e.message || "无法打开保存对话框");
-      return;
+    } finally {
+      clearTimeout(job.timer);
+      if (s.job === job) s.job = null;
+      if (visible(s)) paintProgress();
     }
-    if (!localPath) { footEl.textContent = "下载已取消"; return; }
+  }
 
-    footEl.textContent = "下载中… " + it.name;
+  async function download() {
+    const s = active;
+    if (!current(s)) return;
+    const it = s.items.find(x=>x.name===s.selected);
+    if (!it || it.is_dir) return Status.toast('提示','请先选中要下载的文件','info');
+    const sequence = s.sequence;
+    const target = {sid:s.sid, token:s.token, ...locationOf(s), path:fullPath(s,it.name)};
     try {
-      const r = await fetch("/api/sftp/download-to", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sid, path: full, shell: useShell ? "1" : "0", local_path: localPath }),
-      });
-      const j = await r.json();
-      if (!j.ok) throw new Error(j.message || "下载失败");
-      Status.toast("成功", `已下载 ${it.name}\n保存位置：${j.data.path}`, "ok", 5000);
-      footEl.textContent = "已下载到 " + j.data.path;
-    } catch (e) {
-      Status.toast("下载失败", e.message, "err");
-      footEl.textContent = "下载失败：" + e.message;
-    }
+      const local = await window.pywebview?.api?.pick_save_path?.(it.name);
+      if (!current(s) || sequence !== s.sequence) return;
+      if (!local) { if (visible(s)) footEl.textContent = '下载已取消'; return; }
+      if (visible(s)) footEl.textContent = '下载中… ' + it.name;
+      const data = await api('/api/sftp/download-to',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({...target,local_path:local})});
+      notify(s,'下载成功','已下载到 ' + data.path,'ok');
+    } catch(e) { notify(s,'下载失败','下载失败：' + e.message,'err'); }
   }
 
-  function setShellView(on) {
-    useShell = !!on;
-    // 同步更新该会话缓存里的视图设置，避免来回切换后丢失
-    if (sid && sessionCache[sid]) sessionCache[sid].useShell = useShell;
-    if (sid) load(path);
-  }
-
-  return { open, setSid, refresh, updir, goto, mkdir, pickFile, upload, download, setShellView, stopSftp };
+  return {open, setSid, drop, refresh, updir, goto, mkdir, pickFile, picked, upload, download, setShellView, stopSftp};
 })();
 
 document.getElementById("sftp-refresh").addEventListener("click", () => SFTP.refresh());
@@ -405,7 +332,7 @@ document.getElementById("sftp-up").addEventListener("click", () => SFTP.pickFile
 document.getElementById("sftp-down").addEventListener("click", () => SFTP.download());
 document.getElementById("sftp-file").addEventListener("change", (e) => {
   const f = e.target.files[0];
-  SFTP.upload(f);
+  SFTP.picked(f);
   e.target.value = "";
 });
 const shellViewCheckEl = document.getElementById("sftp-shell-view");

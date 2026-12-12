@@ -610,10 +610,8 @@ class StorageTools:
 
     @tool_operation(timeout=120)
     async def volume_occupants(self, mount):
-        if not re.fullmatch(r"/(?:volume\d+|home)", mount or ""):
-            raise ValueError("请选择 /volumeN 或 /home 挂载点")
-        await self._tool_run("mountpoint -q " + q(mount))
-        await self._tool_run("command -v fuser")
+        if mount and not re.fullmatch(r"/volume\d+", mount):
+            raise ValueError("请选择 /volumeN 挂载点")
         raw = await self._tool_run("findmnt -J -o SOURCE,TARGET,MAJ:MIN")
         def flatten(items):
             rows = []
@@ -621,11 +619,20 @@ class StorageTools:
                 rows.append(item); rows.extend(flatten(item.get("children", [])))
             return rows
         rows = flatten(json.loads(raw).get("filesystems", []))
+        mounts = sorted({r['target'] for r in rows if re.fullmatch(r'/volume\d+', r.get('target') or '')},
+                        key=lambda path: int(path[7:]))
+        if not mounts:
+            raise RuntimeError("未发现已挂载的存储卷")
+        if not mount:
+            mount = mounts[0]
+        if mount not in mounts:
+            raise RuntimeError("目标卷已卸载，请重新选择存储卷")
+        await self._tool_run("mountpoint -q " + q(mount))
+        await self._tool_run("command -v fuser")
         target = next((r for r in rows if r.get("target") == mount), None)
         if not target or not target.get("maj:min"):
             raise RuntimeError("挂载设备身份未知")
         aliases = [r["target"] for r in rows if r.get("maj:min") == target["maj:min"]]
-        mounts = sorted(set(r["target"] for r in rows if re.fullmatch(r"/(?:volume\d+|home)", r.get("target", ""))))
         nfs = {"exports": [], "entries": [], "active": False, "known": True}
         issues = []
         try:
@@ -687,9 +694,10 @@ class StorageTools:
         for service in data["services"]:
             reason = volume_service_protection(service["unit"])
             service.update(protected=bool(reason), protection_reason=reason)
+        data["recovery"] = [r for r in await self.volume_recovery()
+                            if r.get('mount') == mount and r.get('device') == data['device']]
         self.volume_scans[data["scan_id"]] = data
         self.volume_scans = {k: v for k, v in self.volume_scans.items() if time.time() - v["scanned_at"] < 600}
-        data["recovery"] = await self.volume_recovery()
         return data
 
     async def volume_recovery(self):
@@ -711,13 +719,24 @@ class StorageTools:
         reason = volume_service_protection(unit)
         if action == "stop" and reason:
             raise ValueError(f"{unit} 已保护（{reason}），禁止停用")
-        if unit.endswith(".scope") and (not unit.startswith("session-") or action == "start"):
-            raise ValueError("会话 scope 仅允许停止，无法自动恢复")
+        if unit.endswith(".scope"):
+            raise ValueError("登录会话仅展示，禁止批量操作")
         recovery = {r["unit"]: r for r in await self.volume_recovery()}
         if action == "start":
             record = recovery.get(unit)
             if not record:
                 raise RuntimeError("没有该服务的停用记录，未执行启动")
+            # Legacy records without identity may only be handled outside the batch API.
+            if mount or scan_id or record.get('mount') or record.get('device'):
+                scan = self.volume_scans.get(scan_id)
+                if (not scan or not mount or scan['mount'] != mount or record.get('mount') != mount
+                        or not record.get('device') or record['device'] != scan['device']
+                        or time.time() - scan['scanned_at'] > 600
+                        or record not in scan.get('recovery', [])):
+                    raise RuntimeError('恢复记录或目标已改变，请重新扫描原存储卷')
+                actual = (await self._tool_run('findmnt -n -o MAJ:MIN --mountpoint ' + q(mount))).strip()
+                if actual != record['device']:
+                    raise RuntimeError('挂载设备已变化，请重新扫描')
             if unit == "nfs:exports":
                 for entry in record["entries"]:
                     await self._tool_run("exportfs -i -o " + q(entry["options"]) + " " + q(entry["client"] + ":" + entry["path"]))
@@ -735,7 +754,7 @@ class StorageTools:
         actual = (await self._tool_run("findmnt -n -o MAJ:MIN --mountpoint " + q(mount))).strip()
         if actual != scan["device"]:
             raise RuntimeError("挂载设备已变化，请重新扫描")
-        allowed = {x["unit"] for x in scan["services"] + scan["sessions"]}
+        allowed = {x["unit"] for x in scan["services"]}
         if unit != "nfs:exports" and unit not in allowed:
             raise RuntimeError("该服务不属于此扫描结果")
         if unit in recovery:
@@ -767,13 +786,11 @@ class StorageTools:
             if active != "active":
                 return {"ok": True, "changed": False, "msg": "该服务原本未运行，未加入恢复清单"}
             record["previous_state"] = active
-            if unit.endswith(".service"):
-                await self._save_recovery(record)
+            await self._save_recovery(record)
             await self._tool_run("systemctl stop " + q(unit))
             state = (await self._tool_run("systemctl show -p ActiveState --value " + q(unit))).strip()
             if state not in ("inactive", "failed"):
                 raise RuntimeError("停用后状态未确认，保留恢复记录供检查")
         record["status"] = "stopped"
-        if not unit.endswith(".scope"):
-            await self._save_recovery(record)
-        return {"ok": True, "changed": True, "msg": "已停用 " + unit, "recovery": record if not unit.endswith(".scope") else None}
+        await self._save_recovery(record)
+        return {"ok": True, "changed": True, "msg": "已停用 " + unit, "recovery": record}

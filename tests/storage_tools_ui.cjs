@@ -13,14 +13,20 @@ const vol=(services=['alpha.service','beta.service'])=>({ok:true,complete:true,s
 const json=(route,data)=>route.fulfill({json:{ok:true,data}});
 async function setup(){
  const f=await fixture();f.calls=[];f.handlers={};
+ const recovery = new Map();
  await f.context.route('**/api/**',async r=>{
   const u=new URL(r.request().url()),p=u.pathname;
   if(!/^\/api\/(lvm|snapshot|btrfs|volume)\//.test(p))return r.fallback();
   const entry={method:r.request().method(),path:p,query:Object.fromEntries(u.searchParams)};f.calls.push(entry);
   if(f.handlers[p])return f.handlers[p](r,u,entry);
   if(p==='/api/lvm/info')return json(r,lvm(u.searchParams.get('sid')==='fixture-b'?'vg_b':'vg_a'));
-  if(p==='/api/volume/occupants')return json(r,vol());
-  if(p==='/api/volume/service')return json(r,{ok:true,msg:'fixture action succeeded'});
+  const {sid,unit,action}=entry.query;
+  if(p==='/api/volume/occupants')return json(r,{...vol(),device:'253:1',recovery:[...(recovery.get(sid)||[])]});
+  if(p==='/api/volume/service'){
+   const rows=(recovery.get(sid)||[]).filter(x=>x.unit!==unit);
+   if(action==='stop')rows.push({unit,mount:'/volume1',device:'253:1',status:'stopped'});
+   recovery.set(sid,rows);return json(r,{ok:true,msg:'fixture action succeeded'});
+  }
   if(['/api/btrfs/scan','/api/btrfs/overview','/api/btrfs/balance/overview'].includes(p))return json(r,{ok:true,volumes});
   if(p==='/api/btrfs/balance/status')return json(r,{ok:true,state:'running',progress:{pct:20,done:2,total:10},text:'Balance is running'});
   if(p==='/api/snapshot/restore/progress')return json(r,{status:'none'});
@@ -208,12 +214,27 @@ async function test(name,fn){let f;try{f=await setup();const evidence=await fn(f
   });
   await test('UI-25 old ctl service recovery stays available as start only',async f=>{
    let restored=false;
-   f.handlers['/api/volume/occupants']=r=>json(r,{...vol(['ctl_serv.service']),recovery:restored?[]:[{unit:'ctl_serv.service',kind:'服务',status:'stopped'}]});
+   f.handlers['/api/volume/occupants']=r=>json(r,{...vol(['ctl_serv.service']),device:'253:1',recovery:restored?[]:[{unit:'ctl_serv.service',mount:'/volume1',device:'253:1',kind:'服务',status:'stopped'}]});
    f.handlers['/api/volume/service']=(r,u)=>{assert.equal(u.searchParams.get('unit'),'ctl_serv.service');assert.equal(u.searchParams.get('action'),'start');restored=true;return json(r,{ok:true,msg:'restored'});};
    await enter(f,'volscan');await f.page.locator('#volscan-startlast').click();
    await f.page.locator('#volscan-startlast').waitFor({state:'detached'});
    const actions=f.calls.filter(x=>x.path==='/api/volume/service');assert.equal(actions.length,1);
    return {actions};
+  });
+  await test('UI-27 only matching volume recovery; login scopes are display only',async f=>{
+   f.handlers['/api/volume/occupants']=r=>json(r,{...vol(['demo.service']),device:'253:1',
+    sessions:[{unit:'session-42.scope',comm:['sshd','bash']}],recovery:[
+     {unit:'ok.service',mount:'/volume1',device:'253:1'},{unit:'other.service',mount:'/volume2',device:'253:2'},
+     {unit:'replaced.service',mount:'/volume1',device:'253:9'},{unit:'unknown.service'}]});
+   await enter(f,'volscan');
+   assert.equal(f.calls.find(c=>c.path==='/api/volume/occupants').query.mount,'');
+   assert.match(await f.page.locator('#volscan-result').innerText(),/session-42.scope/);
+   await f.page.click('#volscan-startlast');
+   await f.page.waitForFunction(()=>document.querySelector('#tool-log')?.textContent.includes('恢复完成'));
+   await stopAll(f);
+   await f.page.waitForFunction(()=>document.querySelector('#tool-log')?.textContent.includes('停用完成'));
+   const actions=f.calls.filter(c=>c.path==='/api/volume/service').map(c=>[c.query.action,c.query.unit]);
+   assert.deepEqual(actions,[['start','ok.service'],['stop','demo.service']]);return {actions};
   });
   for (const [module,loaded] of [['volscan','#volscan-mount'],['snapshot','#snap-size'],['btrfs','#btrfs-health']]) {
    await test(`UI-26 ${module} new session starts empty and restores its own state`,async f=>{

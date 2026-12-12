@@ -292,8 +292,8 @@ if _used_port is not None:
 # 单实例 HTTP 探测端口清单：只探上次端口（互斥体机制仍完整兜底单实例）
 PROBE_PORTS = PORTS[:1]
 
-# 进行中的上传任务取消令牌：upload_id -> asyncio.Event（set 后即取消）
-UPLOAD_CANCEL: dict[str, asyncio.Event] = {}
+# 上传任务按会话、连接代次和上传 ID 校验归属。
+UPLOADS = {}
 
 from utils import boot_log, BOOT_LOG, read_clipboard, write_clipboard, encrypt_secret, decrypt_secret  # noqa: E402
 
@@ -407,7 +407,7 @@ def _log_renderer_diagnostics(*_):
 # ---------------------------------------------------------------------------
 # 保留跨版本单实例标识，避免旧版与新版同时写入同一份配置。
 APP_MUTEX_NAME = "NAS-SSH-Client-UGREEN-UI-Preview" if UI_PREVIEW else "NAS-SSH-Client-UGREEN"
-WINDOW_TITLE = "NAS-SSH-Client · UI 体验版 v2.39" if UI_PREVIEW else "NAS-SSH-Client"
+WINDOW_TITLE = "NAS-SSH-Client · UI 体验版 v2.40" if UI_PREVIEW else "NAS-SSH-Client"
 ERROR_ALREADY_EXISTS = 183
 SW_RESTORE = 9
 
@@ -1260,6 +1260,13 @@ def get_session(sid: str):
     return s
 
 
+def _file_session(params, sid=None):
+    session = get_session(sid or params.get('sid', ''))
+    if session.status != 'connected' or not session.tool_token or params.get('token') != session.tool_token:
+        raise web.HTTPConflict(text='连接已改变，请刷新后重试')
+    return session
+
+
 # ---------------------------------------------------------------------------
 # 保存连接的本地持久化（文件存储，退出后仍保留）
 #
@@ -1487,7 +1494,7 @@ def _sftp_auto_setting() -> bool:
 
 async def api_session_sftp_enable(request: web.Request) -> web.Response:
     """v1.70：为「SFTP 默认连接已关闭」的会话手动建立 SFTP 通道（文件传输面板按钮触发）。"""
-    session = get_session(request.match_info["sid"])
+    session = _file_session(request.query, request.match_info['sid'])
     if session.light_mode:
         return json_err("轻量连接不建立 SFTP 通道，不支持手动连接", code=400)
     try:
@@ -1501,7 +1508,7 @@ async def api_session_sftp_enable(request: web.Request) -> web.Response:
 
 async def api_session_sftp_stop(request: web.Request) -> web.Response:
     """v1.97：手动停止 SFTP 通道（文件传输面板「停止 SFTP」按钮）。SSH 连接保持。"""
-    session = get_session(request.match_info["sid"])
+    session = _file_session(request.query, request.match_info['sid'])
     try:
         result = await session.stop_sftp()
     except Exception as e:  # noqa: BLE001
@@ -1723,7 +1730,7 @@ async def api_sftp_list(request: web.Request) -> web.Response:
     sid = request.query.get("sid", "")
     path = request.query.get("path", "/")
     use_shell = request.query.get("shell") == "1"
-    session = get_session(sid)
+    session = _file_session(request.query)
     try:
         items = await session.list_dir(path, use_shell=use_shell)
     except Exception as e:  # noqa: BLE001
@@ -1735,7 +1742,7 @@ async def api_sftp_mkdir(request: web.Request) -> web.Response:
     sid = request.query.get("sid", "")
     path = request.query.get("path", "")
     use_shell = request.query.get("shell") == "1"
-    session = get_session(sid)
+    session = _file_session(request.query)
     if not path:
         return json_err("路径为空")
     try:
@@ -1752,7 +1759,7 @@ async def api_sftp_download(request: web.Request) -> web.Response:
     sid = request.query.get("sid", "")
     path = request.query.get("path", "")
     use_shell = request.query.get("shell") == "1"
-    session = get_session(sid)
+    session = _file_session(request.query)
     if not path:
         return json_err("路径为空")
     filename = os.path.basename(path) or "download"
@@ -1782,7 +1789,7 @@ async def api_sftp_download_to(request: web.Request) -> web.Response:
     path = body.get("path", "")
     use_shell = body.get("shell") == "1"
     local_path = body.get("local_path", "")
-    session = get_session(sid)
+    session = _file_session(body)
     if not path:
         return json_err("路径为空")
     filename = os.path.basename(path) or "download"
@@ -1794,6 +1801,7 @@ async def api_sftp_download_to(request: web.Request) -> web.Response:
     if not local_path:
         return json_err("用户取消或未选择保存位置", code=499)
 
+    _file_session(body)
     try:
         if use_shell:
             n = await session.shell_download_to_local(path, local_path)
@@ -1822,10 +1830,11 @@ async def api_sftp_download_to_dir(request: web.Request) -> web.Response:
         return json_err("未选择要下载的文件")
     if not local_dir:
         return json_err("未选择保存目录", code=499)
-    session = get_session(sid)
+    session = _file_session(body)
 
     ok_list, fail_list = [], []
     for remote in paths:
+        _file_session(body)
         if not remote:
             continue
         filename = os.path.basename(remote) or "download"
@@ -1856,24 +1865,44 @@ async def api_sftp_upload_begin(request: web.Request) -> web.Response:
     """申请一个上传任务 id，用于支持「取消」与「同名重命名探测」。"""
     import uuid as _uuid
     upload_id = _uuid.uuid4().hex
-    UPLOAD_CANCEL[upload_id] = asyncio.Event()
+    session = _file_session(request.query)
+    job = {'sid': session.sid, 'token': session.tool_token, 'cancel': asyncio.Event(),
+           'started': False, 'written': 0}
+    job['expiry'] = asyncio.get_running_loop().call_later(60, UPLOADS.pop, upload_id, None)
+    UPLOADS[upload_id] = job
     return json_ok({"upload_id": upload_id})
+
+
+def _upload_job(request):
+    job = UPLOADS.get(request.query.get('upload_id'))
+    if job and job['sid'] == request.query.get('sid') and job['token'] == request.query.get('token'):
+        return job
+    return None
+
+
+async def api_sftp_upload_progress(request):
+    job = _upload_job(request)
+    if job is None:
+        return json_err('上传任务已结束', code=404)
+    return json_ok({'written': job['written']})
 
 
 async def api_sftp_upload_cancel(request: web.Request) -> web.Response:
     """取消一个进行中的上传任务。"""
     upload_id = request.query.get("upload_id", "")
-    ev = UPLOAD_CANCEL.get(upload_id)
-    if ev is None:
+    job = _upload_job(request)
+    if job is None:
         return json_err("找不到该上传任务（可能已结束）", code=404)
-    ev.set()
+    job['cancel'].set()
+    if not job['started']:
+        job['expiry'].cancel()
+        UPLOADS.pop(upload_id, None)
     return json_ok({"cancelled": upload_id})
 
 
 async def api_services_check(request: web.Request) -> web.Response:
     """检测指定会话所连 NAS 上是否有启动失败 / 异常退出的服务或容器。"""
-    sid = request.query.get("sid", "")
-    session = get_session(sid)
+    session = _file_session(request.query)
     try:
         result = await session.check_failed_services()
     except Exception as e:  # noqa: BLE001
@@ -1883,8 +1912,7 @@ async def api_services_check(request: web.Request) -> web.Response:
 
 async def api_smart_check(request: web.Request) -> web.Response:
     """SMART 硬盘健康检测（v1.39 新增）：健康状态 / 型号 / 温度 / 通电时间 / 预失败指标。"""
-    sid = request.query.get("sid", "")
-    session = get_session(sid)
+    session = _file_session(request.query)
     try:
         result = await session.get_smart_info()
     except Exception as e:  # noqa: BLE001
@@ -2496,7 +2524,7 @@ async def api_btdu_install(request: web.Request) -> web.Response:
 async def api_volume_occupants(request: web.Request) -> web.Response:
     """v1.95：扫描占用指定挂载点的进程（按服务/容器/会话归并）。参数 mount。"""
     sid = request.query.get("sid", "")
-    mount = request.query.get("mount", "/volume1")
+    mount = request.query.get("mount", "")
     session = get_session(sid)
     try:
         result = await session.volume_occupants(mount)
@@ -2513,6 +2541,8 @@ async def api_volume_service(request: web.Request) -> web.Response:
     action = request.query.get("action", "")
     if not unit or not action:
         return json_err("缺少参数：unit / action")
+    if not request.query.get('mount') or not request.query.get('scan_id'):
+        return json_err('请先扫描目标存储卷', code=409)
     session = get_session(sid)
     if request.query.get("token") != session.tool_token:
         return json_err("连接已改变，请重新探测后操作", code=409)
@@ -2529,25 +2559,30 @@ async def api_sftp_upload(request: web.Request) -> web.Response:
     path = request.query.get("path", "")
     use_shell = request.query.get("shell") == "1"
     upload_id = request.query.get("upload_id", "")
-    session = get_session(sid)
+    session = _file_session(request.query)
     if not path:
         return json_err("目标路径为空")
-    cancel_ev = UPLOAD_CANCEL.get(upload_id)
+    job = _upload_job(request)
+    if not job or job['started'] or job['cancel'].is_set():
+        return json_err('上传任务已失效，请重试', code=409)
+    job['started'] = True
+    job['expiry'].cancel()
+    def progress(count):
+        job['written'] = count
     try:
-        if use_shell:
-            real_path, was_renamed = await session.shell_upload(
-                path, request.content, cancel_ev=cancel_ev)
-        else:
-            real_path, was_renamed = await session.upload(
-                path, request.content, cancel_ev=cancel_ev)
+        size = request.content_length
+        if size is None or not 0 <= size <= 256 * 1024 * 1024:
+            return json_err('上传文件长度无效或超过 256 MB')
+        upload = session.shell_upload if use_shell else session.upload
+        real_path, was_renamed = await upload(path, request.content, cancel_ev=job['cancel'],
+                                             size=size, progress=progress)
     except asyncio.CancelledError:
         # 前端取消：清理令牌，返回专门的取消标记
-        UPLOAD_CANCEL.pop(upload_id, None)
         return json_ok({"cancelled": True, "path": path})
     except Exception as e:  # noqa: BLE001
         return json_err(f"上传失败：{e}", code=502)
     finally:
-        UPLOAD_CANCEL.pop(upload_id, None)
+        UPLOADS.pop(upload_id, None)
     return json_ok({"path": real_path, "saved_as": os.path.basename(real_path),
                     "renamed": was_renamed})
 
@@ -2879,7 +2914,7 @@ async def _preview_update_guard(request, handler):
         if request.method == "GET" and request.path == "/api/update/status":
             return web.json_response({"ok": True, "data": {
                 "state": "idle", "busy": False, "available": False,
-                "auto_check_enabled": False, "current_version": "2.39",
+                "auto_check_enabled": False, "current_version": "2.40",
                 "message": "UI 体验版不接入正式在线更新，请使用正式版检查更新。",
             }})
         return web.json_response({"ok": False, "message": "UI 体验版已隔离正式在线更新。"}, status=403)
@@ -2929,6 +2964,7 @@ def build_app() -> web.Application:
     app.router.add_post("/api/sftp/download-to", api_sftp_download_to)
     app.router.add_post("/api/sftp/download-to-dir", api_sftp_download_to_dir)
     app.router.add_post("/api/sftp/upload/begin", api_sftp_upload_begin)
+    app.router.add_get('/api/sftp/upload/progress', api_sftp_upload_progress)
     app.router.add_post("/api/sftp/upload/cancel", api_sftp_upload_cancel)
     app.router.add_post("/api/sftp/upload", api_sftp_upload)
     app.router.add_get("/api/saved", api_saved_list)

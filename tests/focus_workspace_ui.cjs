@@ -219,6 +219,7 @@ async function fixture(options = {}) {
         }
         case 'POST /api/sftp/mkdir': return fulfill({});
         case 'POST /api/sftp/upload/begin': return fulfill({ upload_id: 'fixture-upload-' + ++uploadNumber });
+        case 'GET /api/sftp/upload/progress': return fulfill({ written: 6 });
         case 'POST /api/sftp/upload':
           return new Promise(resolve => heldUploads.push(async () => {
             try { await fulfill({ cancelled: true }); } catch (_) { /* XHR abort is expected. */ }
@@ -889,7 +890,9 @@ async function main() {
       const chooser = page.waitForEvent('filechooser'); await page.click('#sftp-up');
       await (await chooser).setFiles({ name: 'fixture-upload.txt', mimeType: 'text/plain', buffer: Buffer.from('UI fixture only') });
       await waitUntil(() => evidence.requests.some(value => value.path === '/api/sftp/upload'), 'Upload picker must reach binary transfer');
-      await visible(page, '#sftp-progress'); await visible(page, '#sp-cancel'); await page.click('#sp-cancel');
+      await visible(page, '#sftp-progress'); await visible(page, '#sp-cancel');
+      await page.waitForFunction(() => document.getElementById('sp-info').textContent === '40%');
+      await page.click('#sp-cancel');
       await waitUntil(() => evidence.requests.some(value => value.path === '/api/sftp/upload/cancel'), 'Cancel must address active upload task');
       await hidden(page, '#sftp-progress');
       await page.waitForFunction(() => document.getElementById('sftp-foot').textContent.includes('已取消上传'));
