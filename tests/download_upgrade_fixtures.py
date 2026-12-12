@@ -25,6 +25,11 @@ def exe(version):
     return f'NAS-SSH-Client-v{version}.exe'
 
 
+def release_exe(release):
+    name = exe(release['tag_name'][1:])
+    return next(a for a in release['assets'] if a['name'] in (name, 'ugreen-' + name))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dir', type=Path, required=True)
@@ -40,10 +45,11 @@ def main():
     tag = args.tag or gh_json(f'{api}/latest')['tag_name']
     parts(tag)
     pages = gh_json('--paginate', '--slurp', f'{api}?per_page=100')
-    previous = previous_release([release for page in pages for release in page], tag)
+    releases = {release['tag_name']: release for page in pages for release in page}
+    previous = previous_release(releases.values(), tag)
     version = tag[1:]
     old = previous['tag_name'][1:]
-    digest = next(a['digest'] for a in previous['assets'] if a['name'] == exe(old))
+    digest = release_exe(previous)['digest']
     if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest or ''):
         raise ValueError(f'Release {old} has no SHA-256 digest for its official EXE')
 
@@ -55,8 +61,12 @@ def main():
 
     pins = json.loads(Path(__file__).with_name('upgrade_baselines.json').read_text(encoding='utf-8'))
     for baseline in sorted(set(pins) | {old}, key=lambda v: parts('v' + v)):
-        download('v' + baseline, exe(baseline))
-    download(tag, exe(version), 'latest.json')
+        if parts('v' + baseline) < parts(tag):
+            download('v' + baseline, release_exe(releases['v' + baseline])['name'])
+    assets = [exe(version), 'latest.json']
+    if parts(tag) >= (2, 39):
+        assets.append('compatibility-latest.json')
+    download(tag, *assets)
     manifest = json.loads((args.dir / 'latest.json').read_text(encoding='utf-8'))
     if manifest['version'] != version:
         raise ValueError('Release tag and signed manifest version differ')

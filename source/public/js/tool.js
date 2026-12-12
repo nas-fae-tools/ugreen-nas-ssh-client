@@ -13,7 +13,7 @@ const Tool = (() => {
 
   const SNAP_EMPTY = '<div class="tool-empty">点击「探测 LVM」获取远端卷组 / 逻辑卷信息，再选择目标创建快照。</div>';
   const BTRFS_EMPTY = '<div class="tool-empty">点击「扫描存储卷」列出 /volume* 下的 BTRFS 存储卷，点选卡片后平衡。</div>';
-  const VOLSCAN_EMPTY = '<div class="tool-empty">填写挂载点（默认 /volume1）后点击「扫描占用」，列出占用该卷的服务并可停用/启动。</div>';
+  const VOLSCAN_EMPTY = '<div class="tool-empty">尚未扫描存储卷</div>';
   const BTDU_EMPTY = '<div class="tool-empty" role="status">正在检测存储卷…</div>';
   const BTDU_ICONS = {
     drive: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 14h18M7 18h.01M11 18h.01M8 7h8"/>',
@@ -89,7 +89,7 @@ const Tool = (() => {
       box.textContent = `${t.device} · ${t.target} · ${t.operation} · ${t.status} · ${new Date(t.started).toLocaleTimeString()} · 任务 ${t.id.slice(0,8)}`;
       body.prepend(box);
     }
-    body.querySelectorAll('#snap-create,[data-action^="snap-"],#volscan-stopall,#volscan-startlast,#btrfs-start,#btrfs-prog,#btrfs-full,#btdu-install,#btdu-mount,#btdu-copy').forEach(b => {
+    body.querySelectorAll('#snap-create,[data-action^="snap-"],#volscan-stopall,#volscan-startlast,#volscan-mount,#volscan-scan,#btrfs-start,#btrfs-prog,#btrfs-full,#btdu-install,#btdu-mount,#btdu-copy').forEach(b => {
       if (slot.busy) { if (!b.disabled) b.dataset.taskDisabled = "1"; b.disabled = true; }
       else if (b.dataset.taskDisabled) { b.disabled = false; delete b.dataset.taskDisabled; }
     });
@@ -146,7 +146,7 @@ const Tool = (() => {
     }
   }
 
-  function onReconnect(s) {
+  function pause(s) {
     const previous = stateBySid.get(s), module = previous?.module;
     drop(s);
     const st = ensureState(s);
@@ -155,7 +155,11 @@ const Tool = (() => {
     // must confirm the mount before any command can be copied or executed.
     st.btdu.mount = previous?.btdu.mount || '';
     st.needsProbe = !!module;
-    if (renderedSid === s) { renderedSid = ''; renderedModule = null; }
+    return st;
+  }
+
+  function onReconnect(s) {
+    const st = pause(s);
     if (sid() === s) {
       renderCurrent(s);
       if (st.needsProbe) { st.needsProbe = false; detect(); }
@@ -200,6 +204,14 @@ const Tool = (() => {
     btrfsStopPoller(s); // v1.79：同时清理 BTRFS balance 轮询器
     btrfsStopOverviewPoller(s); // v1.81：清理总览轮询器
     stateBySid.delete(s);
+    if (renderedSid === s) {
+      renderedSid = ''; renderedModule = null; renderedState = null;
+      body.replaceChildren();
+      headTitle.textContent = '工具列表'; headSubtitle.textContent = '未选择已连接的会话';
+      headBack.hidden = probeBar.hidden = true;
+      body.parentElement.classList.remove('rc-view', 'btdu-view');
+      probeBar.append(headDetect);
+    }
   }
 
   function escapeHtml(s) {
@@ -793,8 +805,12 @@ const Tool = (() => {
       persist();
       return;
     }
+    if (ensureState(s).volscan.busy) return;
     const probe = beginProbe(s, "volscan");
-    const mount = getInputValue("volscan-mount", "/volume1") || "/volume1";
+    const mount = getInputValue("volscan-mount", "");
+    for (const id of ['volscan-stopall','volscan-startlast','volscan-stopall-go']) {
+      const button = document.getElementById(id); if (button) button.disabled = true;
+    }
     showVolResult(`<div class="result-msg ok">正在扫描 ${escapeHtml(mount)} 的占用进程（fuser + /proc）…</div>`);
     persist();
     try {
@@ -813,10 +829,13 @@ const Tool = (() => {
     persist();
   }
 
+  function volumeRecovery(d) {
+    return (d.recovery || []).filter(r => r.mount && r.mount === d.mount && r.device && r.device === d.device && !r.unit.endsWith('.scope'));
+  }
   function renderVolScan(d) {
     const st = ensureState(sid());
     const mount = d.mount || "/volume1";
-    if (Array.isArray(d.recovery)) st.volscan.stopped = d.recovery;
+    st.volscan.stopped = volumeRecovery(d);
     // v2.03：原生 datalist 样式与 UI 不匹配，改为与 VG/LV 一致的下拉列表
     const mountOpts = (d.mounts || []).map((m) =>
       `<option value="${escapeHtml(m)}"${m === mount ? " selected" : ""}>${escapeHtml(m)}</option>`).join("");
@@ -836,7 +855,7 @@ const Tool = (() => {
       });
     }
     if (sess.length) {
-      listLines += `<div class="volscan-sec">用户会话（${sess.length}）</div>`;
+      listLines += `<div class="volscan-sec">用户会话（${sess.length}，仅展示）</div>`;
       sess.forEach((u) => { listLines += `<div>• ${escapeHtml(u)}</div>`; });
     }
     if ((d.loose || []).length) {
@@ -856,7 +875,7 @@ const Tool = (() => {
       : `<div class="result-msg ok">本次未发现用户态进程占用 ${escapeHtml(mount)}；不代表可安全卸载。</div>`;
     const stoppedN = (st.volscan.stopped || []).length;
     const startBtn = stoppedN
-      ? `<button class="btn btn-sm" id="volscan-startlast">▶ 一键启动上次停用（${stoppedN}）</button>` : "";
+      ? `<button class="btn btn-sm" id="volscan-startlast" title="${escapeHtml(st.volscan.stopped.map(r => r.unit).join('、'))}">▶ 一键启动上次停用（${stoppedN}）</button>` : "";
     body.innerHTML = `
       <div class="tool-form">
         <div class="tool-row">
@@ -887,6 +906,7 @@ const Tool = (() => {
     if(mount&&!mount.dataset.bound){mount.dataset.bound="1";mount.addEventListener("change",()=>{
       const st=ensureState(sid());st.volscan.pending=null;st.volscan.probeSequence=(st.volscan.probeSequence||0)+1;
       document.getElementById("volscan-stopall").disabled=true;
+      const restore = document.getElementById('volscan-startlast'); if (restore) restore.disabled = true;
       showVolResult('<div class="result-msg warn">目标挂载点已改变，请重新扫描后操作。</div>');persist();
     });}
     bind("volscan-scan", () => volscanDetect());
@@ -904,16 +924,13 @@ const Tool = (() => {
   // 关键服务继续显示占用，但从确认清单及最终请求中排除；后台独立校验。
   function buildStopAllList(d) {
     const list = [];
-    // v2.09：NFS 导出占用（nfsd 内核持有）排最前，stop = exportfs -ua 撤销导出
+    // 只撤销扫描到的当前卷导出。
     const nfs = d.nfs || { exports: [], active: false };
     if ((nfs.exports || []).length) {
       list.push({ unit: "nfs:exports", kind: "NFS", label: "撤销此卷的 NFS 导出", count: nfs.exports.length });
     }
     (d.services || []).forEach((x) => {
       if (!x.protected && !volumeServiceProtection(x.unit)) list.push({ unit: x.unit, kind: "服务", label: x.unit, count: x.count });
-    });
-    (d.sessions || []).forEach((x) => {
-      list.push({ unit: x.unit, kind: "会话", label: x.unit + "（" + ((x.comm || []).join(", ") || "应用进程") + "）", count: x.count });
     });
     return list;
   }
@@ -957,7 +974,7 @@ const Tool = (() => {
     const st=ensureState(sid()), scan=st.volscan.cache;
     const allowed=new Set(buildStopAllList(scan||{}).map(x=>x.unit));
     const list=action==="stop" ? (st.volscan.pending||[]).filter(x=>allowed.has(x.unit)) : [...(st.volscan.stopped||[])].reverse();
-    if(!list.length || (action==="stop"&&(!scan||scan.complete===false||scan.mount!==getInputValue("volscan-mount",""))))return;
+    if(!list.length || !scan || scan.mount!==getInputValue('volscan-mount','') || (action==='stop' && scan.complete===false))return;
     const ctx=taskContext("volscan",scan?.mount||"原设备恢复清单",action==="stop"?"批量停用":"批量恢复");if(!ctx)return;
     const errors=[];let count=0;ctx.slot.pending=null;
     ctx.slot.stopped=ctx.slot.stopped||[];
@@ -967,16 +984,18 @@ const Tool = (() => {
         ctx.result({ok:true,msg:`${action==="stop"?"停用":"恢复"} ${i+1}/${list.length}：${x.unit}`});
         try{
           const j=await (await fetch(ctx.url("/api/volume/service")+"&unit="+encodeURIComponent(x.unit)+"&action="+action+"&mount="+encodeURIComponent(scan?.mount||"")+"&scan_id="+encodeURIComponent(scan?.scan_id||""),{method:"POST"})).json();
+          if(!ctx.valid())return;
           if(!j.ok)throw new Error(j.message||"操作失败");count++;
           if(action==="stop"&&j.data.changed!==false&&(x.kind==="服务"||x.kind==="NFS")&&!ctx.slot.stopped.some(y=>y.unit===x.unit))ctx.slot.stopped.push(j.data.recovery||x);
           if(action==="start")ctx.slot.stopped=ctx.slot.stopped.filter(y=>y.unit!==x.unit);
         }catch(e){errors.push(x.unit+"："+e.message);}
       }
+      if(!ctx.valid())return;
       ctx.slot.summary=`${action==="stop"?"停用":"恢复"}完成：成功 ${count}/${list.length}。`+(errors.length?"失败项："+errors.join("；"):"");
       ctx.result({ok:!errors.length,msg:ctx.slot.summary});
       if(ctx.valid()){
         const j=await (await fetch(ctx.url("/api/volume/occupants")+"&mount="+encodeURIComponent(scan?.mount||"/volume1"))).json();
-        if(j.ok){ctx.slot.cache=j.data;if(Array.isArray(j.data.recovery))ctx.slot.stopped=j.data.recovery;ctx.slot.renderCached=!ctx.visible();ctx.ui(()=>{renderVolScan(j.data);logLine(ctx.slot.summary,errors.length?"err":"ok");});}
+        if(j.ok && ctx.valid()){ctx.slot.cache=j.data;ctx.slot.stopped=volumeRecovery(j.data);ctx.slot.renderCached=!ctx.visible();ctx.ui(()=>{renderVolScan(j.data);logLine(ctx.slot.summary,errors.length?"err":"ok");});}
       }
     }catch(e){ctx.result({ok:false,msg:e.message});}
     finally{ctx.finish();}
@@ -1869,5 +1888,5 @@ const Tool = (() => {
     if(!btn || btn.disabled || !sid()) return;
     recoveryRequest(sid(),btn.dataset.bc,btn.dataset.key);
   });
-  return { detect, renderForm, show, drop, onReconnect, renderModuleList };
+  return { detect, renderForm, show, drop, pause, onReconnect, renderModuleList };
 })();

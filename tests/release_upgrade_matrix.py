@@ -1,6 +1,8 @@
 """Exercise unmodified release EXEs against an exact signed package on Windows."""
 import argparse
+import asyncio
 import ctypes
+import hashlib
 from ctypes import wintypes
 import json
 import os
@@ -11,6 +13,7 @@ import tempfile
 import threading
 import types
 import uuid
+from unittest.mock import patch
 
 from verify_frozen_update import (
     API, FixtureHandler, FixtureServer, TreeTracker, free_app_port, read_json,
@@ -19,17 +22,62 @@ from verify_frozen_update import (
 from PyInstaller.archive.readers import CArchiveReader
 
 
-def baseline_accepts_manifest(baseline, manifest):
-    """Use the original frozen verifier; never relax an old client's trust policy."""
+def frozen_module(baseline, module):
     archive = CArchiveReader(str(baseline))
     name = next(name for name in archive.toc if name in ('PYZ.pyz', 'PYZ-00.pyz'))
-    verifier = types.ModuleType('release_baseline_updater')
-    exec(archive.open_embedded_archive(name).extract('updater'), verifier.__dict__)
+    original = types.ModuleType('release_baseline_' + module)
+    exec(archive.open_embedded_archive(name).extract(module), original.__dict__)
+    return original
+
+
+def baseline_accepts_manifest(baseline, manifest):
+    """Use the original frozen verifier; never relax an old client's trust policy."""
+    verifier = frozen_module(baseline, 'updater')
     try:
         verifier.verify_manifest(manifest)
     except ValueError:
         return False
     return True
+
+
+def compatibility_pair(updater, canonical, legacy, package):
+    legacy = updater.verify_manifest(legacy)
+    require(canonical['product'] == updater.PRODUCT and legacy['product'] == updater.LEGACY_PRODUCT,
+            '正式清单与兼容清单的产品标识不对应')
+    require(all(legacy[k] == canonical[k] for k in ('version', 'sha256', 'size')), '两份清单没有指向同一个安装包')
+    updater.verify_package(package.resolve(), legacy)
+    return legacy
+
+
+async def check_share(baseline, manifest, package):
+    """Run the old WAN reader against isolated share responses and exact release bytes."""
+    import aiohttp
+    import test_share_source as transport
+    share = frozen_module(baseline, 'share_source')
+    version, name = manifest['package'].split('/')
+    def files(record):
+        return {'json': transport.envelope(dict(status=0, total=1, files=[record]))}
+    for is_package in (False, True):
+        body = package.read_bytes() if is_package else json.dumps(manifest).encode()
+        specs = transport.fixtures()[:3]
+        if is_package:
+            specs.append(files(transport.file_record(version, file_type=1, size=0)))
+            specs.append(files(transport.file_record(name, transport.DIRECTORY + '/' + version, size=len(body))))
+        else:
+            specs.append(files(transport.file_record('latest.json', size=len(body))))
+        specs.append({'json': transport.envelope(dict(result='0123456789abcdef0123456789abcdef'))})
+        specs.append(dict(chunks=[body[i:i+65536] for i in range(0, len(body), 65536)],
+                          media='application/octet-stream' if is_package else 'text/plain; charset=utf-8'))
+        harness = transport.Harness(specs)
+        with patch.object(aiohttp, 'ClientSession', harness.session):
+            client = share.ShareSource()
+            if is_package:
+                digest = hashlib.sha256()
+                n = await client.stream_package(manifest['package'], len(body), lambda chunk, _: digest.update(chunk))
+                require(n == manifest['size'] and digest.hexdigest() == manifest['sha256'], '外网包校验失败')
+            else:
+                require(await client.read_manifest() == body, '外网兼容清单读取失败')
+        require(not harness.specs, '外网读取未完成')
 
 
 def migration_required(updater, old, manifest, accepted):
@@ -305,7 +353,11 @@ def main():
         manifest = updater.verify_manifest(read_json(args.manifest))
         updater.verify_package(args.target_exe.resolve(), manifest)
         version = manifest['version']
-        pins = read_json(Path(__file__).with_name('upgrade_baselines.json'))
+        pins = {v: h for v, h in read_json(Path(__file__).with_name('upgrade_baselines.json')).items()
+                if updater.parse_version(v) < updater.parse_version(version)}
+        legacy = None
+        if updater.parse_version(version) >= (2, 39):
+            legacy = compatibility_pair(updater, manifest, read_json(args.manifest.with_name('compatibility-latest.json')), args.target_exe)
         require(pins.get(args.previous_version, args.previous_sha256) == args.previous_sha256,
                 '上一正式版与固定基底哈希冲突')
         pins[args.previous_version] = args.previous_sha256
@@ -315,26 +367,38 @@ def main():
         report.update(target_version=version, target_sha256=manifest['sha256'], previous_version=args.previous_version)
         args.scratch_dir.mkdir(parents=True, exist_ok=True)
         run = Path(tempfile.mkdtemp(prefix='up-', dir=args.scratch_dir.resolve()))
-        migrations = {}
+        migrations, baselines = {}, {}
         for old in versions:
             path = args.baselines_dir / f'NAS-SSH-Client-v{old}.exe'
+            if not path.exists():
+                path = path.with_name('ugreen-' + path.name)
+            baselines[old] = path
             require(sha(path) == pins[old], '正式基底哈希不符')
             accepted = baseline_accepts_manifest(path, manifest)
             migrations[old] = migration_required(updater, old, manifest, accepted)
-        cases = [(v, False) for v in versions]
+            if legacy:
+                require(baseline_accepts_manifest(path, legacy), f'{old} 不接受兼容清单')
+                asyncio.run(check_share(path, legacy, args.target_exe))
+        cases = [(v, False, False) for v in versions]
         if not migrations[args.previous_version]:
-            cases.append((args.previous_version, True))
+            cases.append((args.previous_version, True, False))
+        if legacy:
+            report['compatibility_share_verified'] = versions
+            cases.extend((v, False, True) for v in versions if migrations[v])
+            cases.append(('2.36', True, True))
         report['automatic_rollback_baseline'] = (None if migrations[args.previous_version] else args.previous_version)
         # Serialize real GUIs, which share the product's system mutex.
-        for old, rollback in cases:
-            manual = migrations[old]
+        for old, rollback, compatibility in cases:
+            manual = migrations[old] and not compatibility
             mode = 'manual-migration' if manual else ('rollback' if rollback else 'upgrade')
+            if compatibility:
+                mode = 'compatibility-' + mode
             case = {'from': old, 'mode': mode, 'baseline_sha256': pins[old], 'passed': False}
             report['cases'].append(case)
             print(f'RUN  {old} -> {version} ({mode})', flush=True)
-            path = args.baselines_dir / f'NAS-SSH-Client-v{old}.exe'
+            path = baselines[old]
             case['old_verifier_accepts_target'] = not manual
-            installed = run_case(updater, run / f'{old}-{mode}', old, path, pins[old], args.target_exe, manifest, rollback, args.utf8_locale, manual, args.local_prefix)
+            installed = run_case(updater, run / f'{old}-{mode}', old, path, pins[old], args.target_exe, legacy if compatibility else manifest, rollback, args.utf8_locale, manual, args.local_prefix)
             case.update(passed=True, installed_sha256=installed)
             print(f'PASS {old} -> {version} ({mode})', flush=True)
         report['status'] = 'passed'

@@ -165,11 +165,11 @@ jobs:
         run: |
           node tests/connection_input_parser.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/remote_decoder_ui.cjs --app-version 2.39 --output-dir "$env:REGRESSION_OUTPUT_DIR/remote-decoder"
+          node tests/remote_decoder_ui.cjs --app-version 2.40 --output-dir "$env:REGRESSION_OUTPUT_DIR/remote-decoder"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/feedback_235_ui.cjs --app-version 2.39 --output-dir "$env:REGRESSION_OUTPUT_DIR/feedback-235"
+          node tests/feedback_235_ui.cjs --app-version 2.40 --output-dir "$env:REGRESSION_OUTPUT_DIR/feedback-235"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/background_tasks_ui.cjs --app-version 2.39 --output-dir "$env:REGRESSION_OUTPUT_DIR/background-tasks"
+          node tests/background_tasks_ui.cjs --app-version 2.40 --output-dir "$env:REGRESSION_OUTPUT_DIR/background-tasks"
           exit $LASTEXITCODE
       - name: 完整浏览器启动回归（延迟 mock 与旧协议兼容）
         id: browser-tests
@@ -184,7 +184,7 @@ jobs:
         id: workspace-tests
         if: ${{ !cancelled() && steps.python-tests.outcome != 'skipped' }}
         run: |
-          node tests/focus_workspace_ui.cjs --app-version 2.39 --update-version 2.40 --output-dir "$env:REGRESSION_OUTPUT_DIR/workspace" 2>&1 |
+          node tests/focus_workspace_ui.cjs --app-version 2.40 --update-version 2.41 --output-dir "$env:REGRESSION_OUTPUT_DIR/workspace" 2>&1 |
             Tee-Object -FilePath "$env:REGRESSION_OUTPUT_DIR/workspace-tests.log"
           $testExitCode = $LASTEXITCODE
           if ($testExitCode -eq 0) {
@@ -201,8 +201,8 @@ jobs:
         id: feature-tests
         if: ${{ !cancelled() && steps.python-tests.outcome != 'skipped' }}
         run: |
-          foreach ($suite in @('snapshot_text', 'sidebar_badges', 'sidebar_resizer', 'soft_themes', 'tool_navigation', 'tools_appearance', 'tool_probe_navigation', 'storage_tools', 'btdu', 'record_archive', 'recording_sn', 'shutdown_archive', 'connection_interactions', 'title_drag', 'titlebar_controls', 'window_resize', 'mcu_layout')) {
-            node "tests/${suite}_ui.cjs" --app-version 2.39 --update-version 2.40 --output-dir "$env:REGRESSION_OUTPUT_DIR/$suite" 2>&1 |
+          foreach ($suite in @('snapshot_text', 'sidebar_badges', 'sidebar_resizer', 'soft_themes', 'tool_navigation', 'tools_appearance', 'tool_probe_navigation', 'storage_tools', 'session_panels', 'btdu', 'record_archive', 'recording_sn', 'shutdown_archive', 'connection_interactions', 'title_drag', 'titlebar_controls', 'window_resize', 'mcu_layout')) {
+            node "tests/${suite}_ui.cjs" --app-version 2.40 --update-version 2.41 --output-dir "$env:REGRESSION_OUTPUT_DIR/$suite" 2>&1 |
               Tee-Object -FilePath "$env:REGRESSION_OUTPUT_DIR/$suite.log"
             if ($LASTEXITCODE -ne 0) {
               "exit_code=$LASTEXITCODE" >> $env:GITHUB_OUTPUT

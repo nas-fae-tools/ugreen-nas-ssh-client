@@ -492,5 +492,12 @@ const DeviceInfo = (() => {
     render(d);
   }
 
-  return { refresh, cancelRefresh, setSid, setSessionStatus, onVisible, startAutoRefresh, stopAutoRefresh, renderData };
+  function drop(s) {
+    delete lastGoodData[s]; delete lastGoodTime[s]; delete failCount[s];
+    if (sid === s) {
+      cancelRefresh(); stopAutoRefresh(); hideBanner();
+      box.innerHTML = '<div class="device-empty">暂无设备信息</div>';
+    }
+  }
+  return { drop, refresh, cancelRefresh, setSid, setSessionStatus, onVisible, startAutoRefresh, stopAutoRefresh, renderData };
 })();
